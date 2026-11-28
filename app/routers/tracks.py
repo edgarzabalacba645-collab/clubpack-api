@@ -123,8 +123,7 @@ def procesar_y_dejar_en_espera(
     # carátula embebida, se manda como preview en base64 — sin poder
     # verla, es muy difícil decidir si conviene mantenerla o usar la de
     # ClubPack (el usuario tendría que ir a buscarla por otro lado y
-    # volver). Esto va ANTES de staging.guardar porque ese paso MUEVE
-    # el archivo de acá — después de eso ya no está en esta ruta.
+    # volver).
     tiene_caratula = False
     caratula_preview: str | None = None
     try:
@@ -216,9 +215,10 @@ def analizar_track(
 
         return procesar_y_dejar_en_espera(ruta_subida, nombre_original, usuario, tmp_dir, titulo=titulo, remixer=remixer)
     finally:
-        # Lo que haya quedado acá (el original si se descartó con error,
-        # restos si algo falló a mitad de camino) — el convertido ya se
-        # movió afuera por staging.guardar en el camino feliz.
+        # Todo lo que haya en tmp_dir — el original, el convertido — se
+        # borra acá: staging.guardar ya subió el convertido a R2 (ver
+        # app/staging.py), así que el archivo local ya cumplió su función
+        # tanto en el camino feliz como si algo falló a mitad de camino.
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
@@ -227,27 +227,34 @@ def confirmar_subida(
     body: ConfirmarSubidaRequest,
     usuario: UsuarioAutenticado = Depends(requiere_puede_subir),
 ):
-    """Paso 2: sube a R2 el archivo ya analizado y crea el track en el catálogo."""
-    entrada = staging.retirar(body.staging_id, usuario.user_id)
-    if entrada is None:
-        # El "30 min" venía HARDCODEADO acá como texto — quedó mintiendo
-        # cuando STAGING_TTL_SEG se estiró a 90 min (ver app/config.py):
-        # el vencimiento real ya era de 90 min, pero el mensaje seguía
-        # diciendo 30. Ahora sale del mismo valor que usa app/staging.py,
-        # para que no vuelvan a desincronizarse.
-        minutos = settings.STAGING_TTL_SEG // 60
-        raise HTTPException(
-            status_code=404,
-            detail=f"No se encontró el análisis — puede haber vencido ({minutos} min). Volvé a subir el archivo.",
-        )
-
-    # Todo lo de acá trabaja sobre entrada.ruta_mp3 (el archivo en disco),
-    # nunca sobre sus bytes completos en memoria de Python — con sesiones
-    # largas (~200MB) esa carga completa era justo lo que podía hacer caer
-    # el proceso en el plan gratuito de Render (ver nota en app/audio.py).
-    # El archivo temporal recién se borra al final, en el finally, una vez
-    # que ya no hace falta para nada más (ni siquiera para la carátula).
+    """
+    Paso 2: baja de R2 (staging/, ver app/staging.py) el archivo que
+    /tracks/analyze dejó en espera, termina de procesarlo acá (recalcula
+    BPM/key si no se pasaron, peaks, carátula) y lo sube a su key
+    definitiva en el catálogo.
+    """
+    tmp_dir = Path(tempfile.mkdtemp(prefix="clubpack_confirm_"))
     try:
+        entrada = staging.retirar(body.staging_id, usuario.user_id, tmp_dir)
+        if entrada is None:
+            # El "30 min" venía HARDCODEADO acá como texto — quedó mintiendo
+            # cuando STAGING_TTL_SEG se estiró a 90 min (ver app/config.py):
+            # el vencimiento real ya era de 90 min, pero el mensaje seguía
+            # diciendo 30. Ahora sale del mismo valor que usa app/staging.py,
+            # para que no vuelvan a desincronizarse.
+            minutos = settings.STAGING_TTL_SEG // 60
+            raise HTTPException(
+                status_code=404,
+                detail=f"No se encontró el análisis — puede haber vencido ({minutos} min). Volvé a subir el archivo.",
+            )
+
+        # Todo lo de acá trabaja sobre entrada.ruta_mp3 (el archivo recién
+        # bajado de R2 a tmp_dir), nunca sobre sus bytes completos en
+        # memoria de Python — con sesiones largas (~200MB) esa carga
+        # completa era justo lo que podía hacer caer el proceso en el plan
+        # gratuito de Render (ver nota en app/audio.py). tmp_dir se borra
+        # al final, en el finally de afuera, una vez que ya no hace falta
+        # para nada más (ni siquiera para la carátula).
         # Si el usuario elige NO mantener la carátula original, se
         # reemplaza acá, en el archivo en disco, ANTES de subirlo a R2 —
         # así la descarga de verdad queda coherente con lo que el
@@ -343,7 +350,7 @@ def confirmar_subida(
 
         return TrackOut(**track_creado)
     finally:
-        staging.borrar(entrada)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @router.get("/{track_id}/download-url", response_model=DescargaUrlResponse)

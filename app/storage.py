@@ -11,11 +11,13 @@ cambiando st.secrets/st.cache_resource por config.py/lru_cache.
 
 import io
 import uuid
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
 import boto3
 from botocore.client import Config
+from botocore.exceptions import ClientError
 
 from .config import settings
 
@@ -140,3 +142,54 @@ def descargar_a_archivo(storage_path: str, ruta_destino: Path):
 def borrar_archivo(storage_path: str):
     cliente = _cliente_r2()
     cliente.delete_object(Bucket=settings.R2_BUCKET_NAME, Key=storage_path)
+
+
+def subir_archivo_desde_ruta_con_metadata(ruta: Path, key: str, metadata: dict[str, str]) -> None:
+    """
+    Como subir_archivo_desde_ruta_reemplazando, pero adjuntando metadata
+    custom (se guarda como headers x-amz-meta-* del objeto) — la usa
+    app/staging.py para la zona de espera de subidas: ahí mismo, junto
+    con el archivo, viajan los datos de quién lo subió y con qué nombre
+    original, sin depender de nada en memoria ni en disco del proceso
+    (ver la historia completa en el docstring de ese módulo).
+
+    OJO: los valores de `metadata` tienen que ser ASCII — son headers
+    HTTP. Si pueden traer tildes/ñ u otra cosa no-ASCII, quien llama los
+    tiene que URL-encodear antes (ver staging.py).
+    """
+    cliente = _cliente_r2()
+    with open(ruta, "rb") as f:
+        cliente.upload_fileobj(f, settings.R2_BUCKET_NAME, key, ExtraArgs={"Metadata": metadata})
+
+
+def obtener_metadata(key: str) -> tuple[dict[str, str], datetime] | None:
+    """
+    HEAD al objeto: trae su metadata custom y su fecha de modificación
+    SIN bajar el contenido. None si la key no existe (p.ej. ya se
+    confirmó, ya venció y se purgó, o nunca existió).
+    """
+    cliente = _cliente_r2()
+    try:
+        resp = cliente.head_object(Bucket=settings.R2_BUCKET_NAME, Key=key)
+    except ClientError as e:
+        codigo = e.response.get("Error", {}).get("Code")
+        if codigo in ("404", "NoSuchKey", "NotFound"):
+            return None
+        raise
+    return resp.get("Metadata", {}), resp["LastModified"]
+
+
+def listar_con_fecha(prefijo: str) -> list[tuple[str, datetime]]:
+    """
+    Key y fecha de modificación de todos los objetos del bucket que
+    empiecen con `prefijo` — la usa app/staging.py para purgar lo
+    vencido de staging/ sin tener que pedirle la metadata a cada objeto
+    uno por uno (la fecha ya viene en el listado).
+    """
+    cliente = _cliente_r2()
+    paginador = cliente.get_paginator("list_objects_v2")
+    resultado = []
+    for pagina in paginador.paginate(Bucket=settings.R2_BUCKET_NAME, Prefix=prefijo):
+        for obj in pagina.get("Contents", []):
+            resultado.append((obj["Key"], obj["LastModified"]))
+    return resultado

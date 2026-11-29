@@ -63,6 +63,46 @@ def _memoria_mb() -> str:
     return f"proceso={propio:.0f}MB pico, subprocesos={hijos:.0f}MB pico"
 
 
+def liberar_memoria_al_sistema() -> None:
+    """
+    Le pide a glibc (malloc_trim) que devuelva al sistema operativo la
+    memoria que numpy/librosa/numba ya liberaron pero que, por cómo
+    funciona el allocator de C, quedó reservada para este proceso en vez
+    de volver de verdad al SO.
+
+    Esto es harina de otro costal que `_memoria_mb()`: ru_maxrss es un
+    PICO que nunca baja aunque se libere memoria de verdad, así que no
+    sirve para medir si esto funcionó — para eso habría que mirar RSS
+    actual (p.ej. /proc/self/status) en vez del pico. Lo que sí se vio en
+    logs reales de Render es el síntoma que esto ataca: "proceso=" subía
+    330MB (recién arrancado) -> 530MB después de apenas 2 temas de
+    duración normal (ni siquiera largos) y JAMÁS bajaba entre un tema y
+    el siguiente — ni durante los períodos sin ninguna subida recibida.
+    Eso es consistente con fragmentación del heap de C (numpy/numba
+    reservan y liberan bloques grandes todo el tiempo) más que con que
+    Python esté reteniendo objetos de más a propósito.
+
+    Se llama al final de cada request pesada (ver finally: en
+    /tracks/analyze, /tracks/confirm y los endpoints de backfill en
+    routers/tracks.py) para intentar frenar ese efecto "trinquete" antes
+    de que el próximo archivo lo empuje por encima del límite del
+    contenedor. No hay garantía de cuánto libera cada llamada — depende
+    de qué tan fragmentado esté el heap en ese momento — y no inventa
+    memoria si el proceso la necesita de verdad en el momento, pero no
+    tiene ningún efecto secundario negativo, así que no hay motivo para
+    no intentarlo siempre.
+    """
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except OSError:
+        # Entornos sin glibc (musl/Alpine, Windows, etc.) no tienen esta
+        # función — no hay nada para liberar ahí con esta técnica, pero
+        # tampoco es motivo para romper una request que ya terminó bien.
+        logger.debug("liberar_memoria_al_sistema: malloc_trim no disponible en este sistema.")
+
+
 def precalentar_librosa() -> None:
     """
     Fuerza, con audio de mentira (2 segundos de silencio), los mismos dos

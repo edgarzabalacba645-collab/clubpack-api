@@ -220,6 +220,11 @@ def analizar_track(
         # app/staging.py), así que el archivo local ya cumplió su función
         # tanto en el camino feliz como si algo falló a mitad de camino.
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        # Este es el paso más pesado de todos (transcodificación +
+        # medición de loudness + BPM/key con librosa) — el primer
+        # candidato para intentar devolverle memoria al SO antes de que
+        # llegue el próximo archivo (ver audio.liberar_memoria_al_sistema).
+        audio.liberar_memoria_al_sistema()
 
 
 @router.post("/confirm", response_model=TrackOut)
@@ -351,6 +356,7 @@ def confirmar_subida(
         return TrackOut(**track_creado)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        audio.liberar_memoria_al_sistema()
 
 
 @router.get("/{track_id}/download-url", response_model=DescargaUrlResponse)
@@ -552,6 +558,7 @@ def calcular_peaks_track(
         return TrackOut(**resp2.data[0])
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        audio.liberar_memoria_al_sistema()
 
 
 @router.get("/admin/pendientes-portada-generica", response_model=PendientesPortadaResponse)
@@ -639,6 +646,7 @@ def fijar_portada_generica_track(
         return {"ok": True}
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        audio.liberar_memoria_al_sistema()
 
 
 @router.get("/admin/pendientes-volumen", response_model=PendientesVolumenResponse)
@@ -737,6 +745,7 @@ def nivelar_volumen_track(
         return TrackOut(**resp2.data[0])
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        audio.liberar_memoria_al_sistema()
 
 
 @router.delete("/{track_id}")

@@ -167,11 +167,18 @@ def _medir_loudness(ruta: Path) -> dict[str, float] | None:
     """
     resultado = subprocess.run(
         [
-            "ffmpeg", "-i", str(ruta),
+            "ffmpeg", "-vn", "-i", str(ruta),
             "-af", f"loudnorm=I={LOUDNORM_I}:TP={LOUDNORM_TP}:LRA={LOUDNORM_LRA}:print_format=json",
             "-f", "null", "-",
         ],
-        capture_output=True,
+        # "-f null -" no escribe nada útil en stdout (el muxer "null"
+        # descarta todo) — no hace falta bufferearlo. El bloque JSON que
+        # se busca más abajo viene siempre por stderr. "-vn" de paso:
+        # esta pasada es solo para medir el AUDIO, no hace falta que
+        # ffmpeg además decodifique una carátula embebida si el archivo
+        # trae una.
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
     salida = resultado.stderr.decode(errors="ignore")
     coincidencia = re.search(r"\{\s*\"input_i\".*?\}", salida, re.DOTALL)
@@ -196,6 +203,15 @@ def _medir_loudness(ruta: Path) -> dict[str, float] | None:
     return valores
 
 
+# Por encima de esto, _medir_loudness (una pasada ENTERA extra de ffmpeg
+# sobre todo el archivo, antes de la pasada de conversión de siempre) se
+# salta directamente — ver el porqué en el docstring de abajo. 25 min
+# deja cómodo cualquier tema/remix normal (lo habitual son 3-10 min) y
+# corta bien por debajo del megamix de 64 min que ya había tirado abajo
+# este mismo proceso por memoria en el pasado (ver _memoria_mb).
+MEDICION_LOUDNESS_DURACION_MAX_SEG = 25 * 60
+
+
 def transcodificar_a_mp3_320(ruta_entrada: Path, ruta_salida: Path) -> tuple[Path, str | None, bool]:
     """
     Convierte cualquier audio soportado por ffmpeg a MP3 CBR 320kbps,
@@ -211,16 +227,41 @@ def transcodificar_a_mp3_320(ruta_entrada: Path, ruta_salida: Path) -> tuple[Pat
     Si ffmpeg no está disponible, deja `ruta_entrada` tal cual (sin
     convertir ni nivelar) y avisa — para no romper el flujo en un
     entorno sin ffmpeg. Si ffmpeg sí está pero no se pudo medir el
-    volumen (ver _medir_loudness), se sigue convirtiendo a MP3 320 igual
-    que antes, simplemente sin el nivelado — tampoco es motivo para
-    romper la subida.
+    volumen (ver _medir_loudness: archivo corrupto o silencioso), se
+    sigue convirtiendo a MP3 320 igual que antes, simplemente sin el
+    nivelado — tampoco es motivo para romper la subida.
+
+    Para archivos largos (> MEDICION_LOUDNESS_DURACION_MAX_SEG, en la
+    práctica mezclas/megamixes) se salta directamente _medir_loudness —
+    ES DECIR, la pasada completa de ffmpeg que mide el volumen antes de
+    nivelarlo — y loudnorm nivela igual pero en su propio modo "dinámico"
+    de UNA sola pasada (sin measured_*, el mismo camino al que ya caía
+    esta función cuando la medición fallaba por otros motivos). Se pierde
+    el corrimiento lineal prolijo (dinámica intacta) a cambio de evitar
+    correr DOS pasadas completas de ffmpeg sobre un archivo largo en el
+    proceso más chico (512MB) de Render — que es justo el patrón que ya
+    había tirado el proceso abajo por memoria antes de que existiera
+    siquiera el nivelado de volumen. Para este caso SÍ se considera
+    nivelado=True (el filtro corrió de verdad y de verdad llevó el
+    volumen al estándar), a diferencia de cuando _medir_loudness falla
+    por el audio en sí (ahí ni el modo dinámico tiene demasiado sentido).
     """
     if not _hay_herramienta("ffmpeg"):
         aviso = "ffmpeg no está instalado en este servidor — se subió el archivo sin convertir a MP3 320."
         logger.warning(aviso)
         return ruta_entrada, aviso, False
 
-    medicion = _medir_loudness(ruta_entrada)
+    duracion = obtener_duracion_seg(ruta_entrada)
+    omitir_medicion = duracion is not None and duracion > MEDICION_LOUDNESS_DURACION_MAX_SEG
+    if omitir_medicion:
+        logger.info(
+            "transcodificar_a_mp3_320: archivo de %ss (> %ss) — se salta la medición de 2 pasadas, "
+            "loudnorm nivela en modo dinámico de 1 sola pasada.",
+            duracion, MEDICION_LOUDNESS_DURACION_MAX_SEG,
+        )
+        medicion = None
+    else:
+        medicion = _medir_loudness(ruta_entrada)
     logger.info("transcodificar_a_mp3_320: medición de volumen lista — %s", _memoria_mb())
 
     filtro_audio = f"loudnorm=I={LOUDNORM_I}:TP={LOUDNORM_TP}:LRA={LOUDNORM_LRA}"
@@ -260,8 +301,13 @@ def transcodificar_a_mp3_320(ruta_entrada: Path, ruta_salida: Path) -> tuple[Pat
         raise RuntimeError(
             f"No se pudo convertir el audio a MP3 320kbps: {resultado.stderr.decode(errors='ignore')[-500:]}"
         )
-    logger.info("transcodificar_a_mp3_320: listo (nivelado=%s) — %s", bool(medicion), _memoria_mb())
-    return ruta_salida, None, bool(medicion)
+    # Ver el docstring: nivelado=True tanto con medición precisa como
+    # cuando se saltó a propósito por ser un archivo largo (loudnorm de
+    # todos modos corrió y niveló, solo que en modo dinámico) — False
+    # solo cuando _medir_loudness se intentó y falló por el audio en sí.
+    nivelado = bool(medicion) or omitir_medicion
+    logger.info("transcodificar_a_mp3_320: listo (nivelado=%s) — %s", nivelado, _memoria_mb())
+    return ruta_salida, None, nivelado
 
 
 def obtener_duracion_seg(ruta_mp3: Path) -> int | None:

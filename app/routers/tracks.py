@@ -718,15 +718,17 @@ def nivelar_volumen_track(
             raise HTTPException(status_code=502, detail=f"No se pudo bajar el audio de R2: {e}")
 
         try:
-            ruta_final, _aviso, nivelado = audio.transcodificar_a_mp3_320(ruta_original, ruta_nivelada)
+            ruta_final, aviso, nivelado = audio.transcodificar_a_mp3_320(ruta_original, ruta_nivelada)
         except RuntimeError as e:
             raise HTTPException(status_code=422, detail=f"No se pudo nivelar el volumen: {e}")
 
         if not nivelado:
-            raise HTTPException(
-                status_code=422,
-                detail="No se pudo medir el volumen de este track (¿archivo silencioso o corrupto?) — no se tocó.",
-            )
+            # `aviso` ya trae el motivo exacto cuando lo hay (p.ej. "es una
+            # mezcla de más de 25 min, se excluye a propósito") — ver
+            # audio.transcodificar_a_mp3_320. Si vino vacío es porque la
+            # medición se intentó y falló por el audio en sí.
+            detail = aviso or "No se pudo medir el volumen de este track (¿archivo silencioso o corrupto?) — no se tocó."
+            raise HTTPException(status_code=422, detail=detail)
 
         try:
             storage.subir_archivo_desde_ruta_reemplazando(ruta_final, track["storage_path"])

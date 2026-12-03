@@ -41,6 +41,14 @@ class AnalisisTrackResponse(BaseModel):
     caratula_original_preview: str | None = None
 
 
+class RecortarSilencioRequest(BaseModel):
+    # Segundo absoluto (sobre el audio tal como está HOY en el catálogo)
+    # donde cortar — todo lo que sigue se descarta. Lo arma
+    # EditorRecorteSilencio en el frontend (detección automática +
+    # ajuste manual del admin, ver AdminPage/CatalogoCompletoTab).
+    fin_seg: float
+
+
 class ConfirmarSubidaRequest(BaseModel):
     staging_id: str
     titulo: str

@@ -190,7 +190,7 @@ LOUDNORM_TP = -1.0
 LOUDNORM_LRA = 11.0
 
 
-def _medir_loudness(ruta: Path) -> dict[str, float] | None:
+def _medir_loudness(ruta: Path, recorte_fin_seg: float | None = None) -> dict[str, float] | None:
     """
     Primera pasada de ffmpeg (solo mide, no genera ningún archivo): corre
     el filtro loudnorm en modo "print_format=json" para obtener la
@@ -201,16 +201,27 @@ def _medir_loudness(ruta: Path) -> dict[str, float] | None:
     ciegas con una sola pasada — un solo corrimiento de volumen prolijo,
     sin tocarle la dinámica al tema.
 
+    `recorte_fin_seg`, si viene, mide solo hasta ese punto (ver el mismo
+    parámetro en transcodificar_a_mp3_320): así la medición no se ve
+    afectada por el silencio final que se va a recortar en la segunda
+    pasada — si se midiera el archivo ENTERO (silencio incluido) el
+    volumen "medido" saldría levemente distinto al del audio que
+    realmente va a quedar.
+
     Devuelve None si no se pudo medir (archivo corrupto, completamente
     silencioso, etc.) — quien llama debe degradar con gracia a "no
     normalizar" en vez de romper la subida por esto.
     """
+    comando = ["ffmpeg", "-vn"]
+    if recorte_fin_seg is not None:
+        comando += ["-to", str(recorte_fin_seg)]
+    comando += [
+        "-i", str(ruta),
+        "-af", f"loudnorm=I={LOUDNORM_I}:TP={LOUDNORM_TP}:LRA={LOUDNORM_LRA}:print_format=json",
+        "-f", "null", "-",
+    ]
     resultado = subprocess.run(
-        [
-            "ffmpeg", "-vn", "-i", str(ruta),
-            "-af", f"loudnorm=I={LOUDNORM_I}:TP={LOUDNORM_TP}:LRA={LOUDNORM_LRA}:print_format=json",
-            "-f", "null", "-",
-        ],
+        comando,
         # "-f null -" no escribe nada útil en stdout (el muxer "null"
         # descarta todo) — no hace falta bufferearlo. El bloque JSON que
         # se busca más abajo viene siempre por stderr. "-vn" de paso:
@@ -252,7 +263,9 @@ def _medir_loudness(ruta: Path) -> dict[str, float] | None:
 NIVELADO_DURACION_MAX_SEG = 25 * 60
 
 
-def transcodificar_a_mp3_320(ruta_entrada: Path, ruta_salida: Path) -> tuple[Path, str | None, bool]:
+def transcodificar_a_mp3_320(
+    ruta_entrada: Path, ruta_salida: Path, recorte_fin_seg: float | None = None
+) -> tuple[Path, str | None, bool]:
     """
     Convierte cualquier audio soportado por ffmpeg a MP3 CBR 320kbps,
     nivelando de paso el volumen a un estándar común (ver LOUDNORM_* acá
@@ -260,29 +273,43 @@ def transcodificar_a_mp3_320(ruta_entrada: Path, ruta_salida: Path) -> tuple[Pat
     (ambas ya en disco — nunca se cargan los bytes del audio en memoria
     de Python). Devuelve (ruta_resultante, advertencia_o_None, nivelado).
 
+    `recorte_fin_seg`, si viene, descarta todo lo que esté DESPUÉS de ese
+    punto (en segundos, sobre el audio original) — pensado para el
+    recorte de silencio final que agrega Admin (ver EditorRecorteSilencio
+    en el frontend y /tracks/{id}/recortar-silencio acá abajo): el
+    recorte se aplica acá, en la MISMA pasada de ffmpeg que ya hacía la
+    conversión, así que el resto del pipeline (duración, BPM, tonalidad,
+    peaks) trabaja solo sobre el audio ya recortado sin ningún paso
+    extra. Se pasa como "-to" ANTES de "-i" (opción de lectura: le dice a
+    ffmpeg que deje de leer el archivo de entrada en ese punto) — mucho
+    más rápido que recortar después de decodificar, y de sobra preciso
+    para esto (no hace falta exactitud de muestra, es solo para sacar
+    silencio).
+
     `nivelado` (bool) dice si el nivelado de volumen se pudo aplicar de
     verdad — lo usa /tracks/confirm para guardar tracks.loudness_lufs
     (ver sql/023_nivelado_volumen.sql) solo cuando corresponde.
 
     Si ffmpeg no está disponible, deja `ruta_entrada` tal cual (sin
-    convertir ni nivelar) y avisa — para no romper el flujo en un
-    entorno sin ffmpeg. Si ffmpeg sí está pero no se pudo medir el
+    convertir, nivelar NI recortar) y avisa — para no romper el flujo en
+    un entorno sin ffmpeg. Si ffmpeg sí está pero no se pudo medir el
     volumen (ver _medir_loudness: archivo corrupto o silencioso), se
     sigue convirtiendo a MP3 320 igual que antes, simplemente sin el
     nivelado — tampoco es motivo para romper la subida.
 
-    Para archivos largos (> NIVELADO_DURACION_MAX_SEG, en la práctica
-    mezclas/megamixes) se EXCLUYE directo el nivelado de volumen: ni se
-    mide ni se aplica el filtro loudnorm, el archivo se transcodifica a
-    MP3 320 tal cual viene. Antes (ver historial en git) estos archivos
-    igual pasaban por loudnorm en modo "dinámico" de una sola pasada
-    (sin medición previa) — pero esa pasada del filtro sobre el audio
-    ENTERO de una mezcla larga era justo el tipo de trabajo que, sumado
-    al resto del pipeline, mantenía inflada la memoria del proceso en
-    producción (ver audio.liberar_memoria_al_sistema y los logs reales
-    de Render que lo confirmaron). Para una mezcla de DJ de larga
-    duración, que ya suele traer su propio volumen bastante parejo de
-    principio a fin, no vale la pena ese costo — se devuelve
+    Para archivos largos (> NIVELADO_DURACION_MAX_SEG DESPUÉS de aplicar
+    el recorte, si lo hay — en la práctica mezclas/megamixes) se EXCLUYE
+    directo el nivelado de volumen: ni se mide ni se aplica el filtro
+    loudnorm, el archivo se transcodifica a MP3 320 tal cual viene (más
+    el recorte, si se pidió uno). Antes (ver historial en git) estos
+    archivos igual pasaban por loudnorm en modo "dinámico" de una sola
+    pasada (sin medición previa) — pero esa pasada del filtro sobre el
+    audio ENTERO de una mezcla larga era justo el tipo de trabajo que,
+    sumado al resto del pipeline, mantenía inflada la memoria del
+    proceso en producción (ver audio.liberar_memoria_al_sistema y los
+    logs reales de Render que lo confirmaron). Para una mezcla de DJ de
+    larga duración, que ya suele traer su propio volumen bastante parejo
+    de principio a fin, no vale la pena ese costo — se devuelve
     nivelado=False (no se tocó el volumen) con un aviso explicando por
     qué, en vez de aplicar una corrección parcial.
     """
@@ -292,7 +319,13 @@ def transcodificar_a_mp3_320(ruta_entrada: Path, ruta_salida: Path) -> tuple[Pat
         return ruta_entrada, aviso, False
 
     duracion = obtener_duracion_seg(ruta_entrada)
-    excluir_nivelado = duracion is not None and duracion > NIVELADO_DURACION_MAX_SEG
+    # La duración "efectiva" (post-recorte) es la que importa para decidir
+    # si corresponde excluir el nivelado — si alguien recorta un archivo
+    # de 26 minutos a 20, ya no tiene sentido tratarlo como "mezcla larga".
+    duracion_efectiva = duracion
+    if duracion_efectiva is not None and recorte_fin_seg is not None:
+        duracion_efectiva = min(duracion_efectiva, recorte_fin_seg)
+    excluir_nivelado = duracion_efectiva is not None and duracion_efectiva > NIVELADO_DURACION_MAX_SEG
 
     aviso = None
     medicion = None
@@ -303,7 +336,7 @@ def transcodificar_a_mp3_320(ruta_entrada: Path, ruta_salida: Path) -> tuple[Pat
         )
         logger.info("transcodificar_a_mp3_320: %s (%ss) — %s", aviso, duracion, _memoria_mb())
     else:
-        medicion = _medir_loudness(ruta_entrada)
+        medicion = _medir_loudness(ruta_entrada, recorte_fin_seg=recorte_fin_seg)
         logger.info("transcodificar_a_mp3_320: medición de volumen lista — %s", _memoria_mb())
 
     filtro_audio = None
@@ -321,7 +354,10 @@ def transcodificar_a_mp3_320(ruta_entrada: Path, ruta_salida: Path) -> tuple[Pat
                 f":offset={medicion['target_offset']}:linear=true"
             )
 
-    comando = ["ffmpeg", "-y", "-i", str(ruta_entrada)]
+    comando = ["ffmpeg", "-y"]
+    if recorte_fin_seg is not None:
+        comando += ["-to", str(recorte_fin_seg)]
+    comando += ["-i", str(ruta_entrada)]
     if filtro_audio:
         comando += ["-af", filtro_audio]
     comando += [

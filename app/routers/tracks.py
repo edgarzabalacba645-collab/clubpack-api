@@ -25,6 +25,7 @@ from ..schemas import (
     PendientesPeaksResponse,
     PendientesPortadaResponse,
     PendientesVolumenResponse,
+    RecortarSilencioRequest,
     TrackOut,
     ZipRequest,
 )
@@ -62,6 +63,7 @@ def procesar_y_dejar_en_espera(
     tmp_dir: Path,
     titulo: str | None = None,
     remixer: str | None = None,
+    recorte_fin_seg: float | None = None,
 ) -> AnalisisTrackResponse:
     """
     Parte común entre /tracks/analyze (archivo recién subido por el
@@ -77,6 +79,13 @@ def procesar_y_dejar_en_espera(
     en ese caso se saltea el chequeo de duplicados por TEXTO (el de
     fingerprint, que no depende de esto, corre siempre).
 
+    `recorte_fin_seg` (solo lo manda /tracks/analyze, ver
+    EditorRecorteSilencio en el frontend) descarta el silencio final que
+    el usuario haya elegido recortar ANTES de analizar — se aplica en la
+    misma pasada de transcodificación (ver audio.transcodificar_a_mp3_320),
+    así que la duración/BPM/tonalidad/fingerprint que siguen ya trabajan
+    sobre el audio recortado, sin ningún paso extra.
+
     Recibe `tmp_dir` ya creado (y lo deja para que el que llama lo borre
     en su propio `finally`) porque quien llama es quien sabe cómo llegó
     `ruta_subida` ahí (upload en chunks vs. descarga de R2) y por lo
@@ -84,7 +93,9 @@ def procesar_y_dejar_en_espera(
     """
     advertencias: list[str] = []
     try:
-        ruta_mp3, aviso, nivelado = audio.transcodificar_a_mp3_320(ruta_subida, tmp_dir / "convertido.mp3")
+        ruta_mp3, aviso, nivelado = audio.transcodificar_a_mp3_320(
+            ruta_subida, tmp_dir / "convertido.mp3", recorte_fin_seg=recorte_fin_seg
+        )
     except RuntimeError as e:
         raise HTTPException(status_code=422, detail=str(e))
     if aviso:
@@ -166,6 +177,11 @@ def analizar_track(
     file: UploadFile,
     titulo: str = Form(...),
     remixer: str = Form(""),
+    # Recorte de silencio final elegido en EditorRecorteSilencio (frontend,
+    # ver SubirTrackPage/subida.tsx) ANTES de analizar — opcional, en
+    # segundos sobre el archivo original. None (lo de siempre: no viene
+    # este campo, o el usuario no tocó el recorte) = no se recorta nada.
+    recorte_fin_seg: float | None = Form(None),
     usuario: UsuarioAutenticado = Depends(requiere_puede_subir),
 ):
     """
@@ -213,7 +229,15 @@ def analizar_track(
             audio._memoria_mb(),
         )
 
-        return procesar_y_dejar_en_espera(ruta_subida, nombre_original, usuario, tmp_dir, titulo=titulo, remixer=remixer)
+        return procesar_y_dejar_en_espera(
+            ruta_subida,
+            nombre_original,
+            usuario,
+            tmp_dir,
+            titulo=titulo,
+            remixer=remixer,
+            recorte_fin_seg=recorte_fin_seg,
+        )
     finally:
         # Todo lo que haya en tmp_dir — el original, el convertido — se
         # borra acá: staging.guardar ya subió el convertido a R2 (ver
@@ -743,6 +767,100 @@ def nivelar_volumen_track(
         )
         if not resp2.data:
             raise HTTPException(status_code=400, detail="No se pudo guardar el volumen nivelado.")
+
+        return TrackOut(**resp2.data[0])
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        audio.liberar_memoria_al_sistema()
+
+
+@router.post("/{track_id}/recortar-silencio", response_model=TrackOut)
+def recortar_silencio_track(
+    track_id: str,
+    body: RecortarSilencioRequest,
+    usuario: UsuarioAutenticado = Depends(requiere_admin),
+):
+    """
+    Recorta el silencio final de UN track que YA está en el catálogo
+    (a pedido de Edgar: hay temas grabados con 1-2 minutos de silencio
+    pegados al final, como parte del mismo archivo — ver
+    EditorRecorteSilencio en el frontend, que detecta el punto
+    automáticamente y deja ajustarlo a mano antes de confirmar).
+
+    Lo baja a disco (nunca a memoria completa — ver
+    storage.descargar_a_archivo), lo vuelve a pasar por el mismo
+    pipeline de conversión que usan los temas nuevos
+    (audio.transcodificar_a_mp3_320, pasándole `recorte_fin_seg` — de
+    paso se reaplica el nivelado de volumen si corresponde, igual que en
+    /tracks/{id}/nivelar-volumen), y lo vuelve a subir a la MISMA key en
+    R2 (storage_path no cambia).
+
+    A diferencia del backfill de nivelado de volumen de más arriba, acá
+    SÍ cambia la duración real del archivo — por eso se recalculan y
+    guardan tanto duracion_seg como peaks (la envolvente que usa el
+    player para dibujar la onda) sobre el audio YA recortado. BPM y
+    tonalidad NO se vuelven a calcular a propósito: el recorte solo saca
+    silencio del final, no toca el contenido musical que ya se había
+    analizado, así que ese valor sigue siendo válido — recalcularlo
+    implicaría correr de nuevo librosa (el paso más pesado de todos) sin
+    necesidad real.
+    """
+    resp = (
+        usuario.client.table("tracks")
+        .select("id, storage_path, duracion_seg")
+        .eq("id", track_id)
+        .maybe_single()
+        .execute()
+    )
+    track = resp.data
+    if not track:
+        raise HTTPException(status_code=404, detail="Track no encontrado.")
+
+    duracion_actual = track.get("duracion_seg")
+    if duracion_actual is not None and body.fin_seg >= duracion_actual - 0.5:
+        raise HTTPException(
+            status_code=400,
+            detail="El punto de corte está al final del tema — no hay nada para recortar.",
+        )
+    if body.fin_seg < 10:
+        raise HTTPException(
+            status_code=400,
+            detail="El punto de corte es demasiado chico — recortaría casi todo el tema.",
+        )
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="clubpack_recorte_"))
+    try:
+        ruta_original = tmp_dir / "original.mp3"
+        ruta_recortada = tmp_dir / "recortado.mp3"
+        try:
+            storage.descargar_a_archivo(track["storage_path"], ruta_original)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"No se pudo bajar el audio de R2: {e}")
+
+        try:
+            ruta_final, _aviso, nivelado = audio.transcodificar_a_mp3_320(
+                ruta_original, ruta_recortada, recorte_fin_seg=body.fin_seg
+            )
+        except RuntimeError as e:
+            raise HTTPException(status_code=422, detail=f"No se pudo recortar el audio: {e}")
+
+        nueva_duracion = audio.obtener_duracion_seg(ruta_final)
+        nuevos_peaks = audio.calcular_peaks(ruta_final)
+
+        try:
+            storage.subir_archivo_desde_ruta_reemplazando(ruta_final, track["storage_path"])
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"No se pudo volver a subir el audio recortado a R2: {e}")
+
+        actualizacion: dict = {"duracion_seg": nueva_duracion}
+        if nuevos_peaks is not None:
+            actualizacion["peaks"] = nuevos_peaks
+        if nivelado:
+            actualizacion["loudness_lufs"] = audio.LOUDNORM_I
+
+        resp2 = usuario.client.table("tracks").update(actualizacion).eq("id", track_id).execute()
+        if not resp2.data:
+            raise HTTPException(status_code=400, detail="No se pudo guardar el track recortado.")
 
         return TrackOut(**resp2.data[0])
     finally:

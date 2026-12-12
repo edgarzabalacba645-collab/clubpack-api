@@ -26,7 +26,7 @@ class UsuarioAutenticado:
 
 
 def _crear_cliente_base() -> Client:
-    return create_client(settings.SUPABASE_URL, settings.SUPABASE_ANON_KEY)
+    return create_client(settings.SUPABASE_URL, settings.SUPABASE_KEY)
 
 
 def get_usuario_actual(authorization: str | None = Header(default=None)) -> UsuarioAutenticado:

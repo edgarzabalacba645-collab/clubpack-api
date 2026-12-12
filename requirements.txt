@@ -1,17 +1,23 @@
-fastapi>=0.115
-uvicorn[standard]>=0.30
-python-multipart>=0.0.9
-python-dotenv>=1.0
-pydantic>=2.8
+# Versiones FIJAS (==) a propósito: Render reinstala todo en cada deploy,
+# y con ">=" cualquier versión nueva de una librería (una major de
+# librosa, numpy, supabase, etc.) podía romper el backend sin que nadie
+# tocara el código. Estas son las versiones probadas el 12/12/2026.
+# Para actualizar: cambiar el número acá, probar en local, y subir.
+fastapi==0.168.0
+uvicorn[standard]==0.56.0
+python-multipart==0.0.34
+python-dotenv==1.2.4
+pydantic==2.14.4
 
-supabase>=2.8
-boto3>=1.35
-pywebpush>=2.0  # notificación push real al navegador (VAPID) — ver app/push.py
-rapidfuzz>=3.9
-httpx>=0.27
-pyacoustid>=1.3  # decodificar fingerprints de chromaprint para comparar por similitud (ver app/duplicados.py)
-numpy>=2.0  # comparación vectorizada de fingerprints en app/duplicados.py (usa np.bitwise_count, numpy 2.0+; librosa ya exige >=2.1 así que esto solo lo deja explícito)
+# supabase 2.34 ya acepta las claves nuevas de Supabase (sb_publishable_...)
+supabase==2.34.1
+boto3==1.44.23
+pywebpush==2.5.0  # notificación push real al navegador (VAPID) — ver app/push.py
+rapidfuzz==3.14.7
+httpx==0.28.1
+pyacoustid==1.3.1  # decodificar fingerprints de chromaprint para comparar por similitud (ver app/duplicados.py)
+numpy==2.5.5  # comparación vectorizada de fingerprints en app/duplicados.py (usa np.bitwise_count, numpy 2.0+)
 
-librosa>=0.10
-soundfile>=0.12
-mutagen>=1.47
+librosa==1.0.1
+soundfile==0.14.0
+mutagen==1.48.1

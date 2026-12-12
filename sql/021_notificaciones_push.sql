@@ -129,7 +129,7 @@ $$;
 -- vault.update_secret con el id que devuelve vault.create_secret —
 -- no insertar de nuevo, el nombre es único.
 select vault.create_secret(
-    '7d23ff5661bd3e2bec8576b287ffb15002862d10ba4707f27c1c98e865fa17c0',
+    'PEGAR-ACA-EL-SECRETO',  -- generarlo con: openssl rand -hex 32 (nunca subirlo a git)
     'mencion_webhook_secret',
     'Secreto compartido con /webhooks/mencion-chat del backend (mismo valor que MENCION_WEBHOOK_SECRET en Render)'
 );

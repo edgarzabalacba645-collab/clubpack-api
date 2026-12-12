@@ -197,7 +197,21 @@ def obtener_balance() -> dict:
             "mensaje": "No se pudo consultar Cloudflare en este momento — probá de nuevo en unos minutos.",
         }
 
-    grupos_storage = datos_storage["viewer"]["accounts"][0]["r2StorageAdaptiveGroups"]
+    # Si el token no tiene acceso a la cuenta dueña del bucket, Cloudflare
+    # responde OK pero con la lista de cuentas vacía: antes eso terminaba
+    # en un IndexError (error 500 en el panel) en vez de un aviso claro.
+    cuentas_storage = ((datos_storage or {}).get("viewer") or {}).get("accounts") or []
+    cuentas_ops = ((datos_ops or {}).get("viewer") or {}).get("accounts") or []
+    if not cuentas_storage or not cuentas_ops:
+        return {
+            "configurado": True,
+            "mensaje": (
+                "El token de Cloudflare no tiene acceso a la cuenta del bucket — al crearlo, en "
+                "\"Account Resources\" elegí la cuenta donde está R2."
+            ),
+        }
+
+    grupos_storage = cuentas_storage[0]["r2StorageAdaptiveGroups"]
     if grupos_storage:
         maxs = grupos_storage[0]["max"]
         bytes_usados = (maxs.get("payloadSize") or 0) + (maxs.get("metadataSize") or 0)
@@ -205,7 +219,7 @@ def obtener_balance() -> dict:
         bytes_usados = 0
     gb_usados = bytes_usados / (1024**3)
 
-    grupos_ops = datos_ops["viewer"]["accounts"][0]["r2OperationsAdaptiveGroups"]
+    grupos_ops = cuentas_ops[0]["r2OperationsAdaptiveGroups"]
     clase_a = 0
     clase_b = 0
     for g in grupos_ops:

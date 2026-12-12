@@ -26,7 +26,24 @@ def _env(nombre: str, default: str | None = None, requerido: bool = False) -> st
 
 class Settings:
     SUPABASE_URL = _env("SUPABASE_URL", requerido=True)
-    SUPABASE_ANON_KEY = _env("SUPABASE_ANON_KEY", requerido=True)
+    # Clave pública de Supabase. Supabase retira las claves "legacy" (anon
+    # / service_role, en formato JWT) a principios de 2027 y las reemplaza
+    # por las nuevas: la "publishable key" (sb_publishable_...) hace
+    # exactamente el mismo papel que la anon key. Se usa la nueva si está
+    # (SUPABASE_PUBLISHABLE_KEY, o la constante de abajo), y la anon key
+    # vieja solo como respaldo mientras siga existiendo. La publishable key
+    # NO es secreta (es la misma que viaja al navegador en el frontend),
+    # por eso puede ir escrita en el código.
+    SUPABASE_PUBLISHABLE_KEY_POR_DEFECTO = ""
+    SUPABASE_KEY = (
+        _env("SUPABASE_PUBLISHABLE_KEY")
+        or SUPABASE_PUBLISHABLE_KEY_POR_DEFECTO
+        or _env("SUPABASE_ANON_KEY")
+    )
+    if not SUPABASE_KEY:
+        raise RuntimeError(
+            "Falta la clave pública de Supabase: SUPABASE_PUBLISHABLE_KEY (o la vieja SUPABASE_ANON_KEY). Ver .env.example"
+        )
 
     R2_ENDPOINT_URL = _env("R2_ENDPOINT_URL", requerido=True)
     R2_ACCESS_KEY_ID = _env("R2_ACCESS_KEY_ID", requerido=True)

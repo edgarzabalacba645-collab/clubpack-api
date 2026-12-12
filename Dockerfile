@@ -1,4 +1,6 @@
-FROM python:3.12-slim
+# Fijado a Debian 13 (trixie): "python:3.12-slim" a secas cambia de versión
+# de Debian sola con el tiempo, y eso puede romper los paquetes de apt de abajo.
+FROM python:3.12-slim-trixie
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \

@@ -101,7 +101,7 @@ async def subir_portada(
     usuario.client.table("tracks").update({"portada_url": key}).eq("id", track_id).execute()
 
     portada_anterior = track.get("portada_url")
-    if portada_anterior and portada_anterior != key:
+    if portada_anterior and portada_anterior != key and storage.es_portada_de(portada_anterior, track_id):
         try:
             storage.borrar_archivo(portada_anterior)
         except Exception:
@@ -140,6 +140,10 @@ async def quitar_portada(
         return {"ok": True}
 
     usuario.client.table("tracks").update({"portada_url": None}).eq("id", track_id).execute()
+
+    if not storage.es_portada_de(portada_actual, track_id):
+        logger.warning("Portada con ruta inesperada en el track %s, no se borra de R2: %s", track_id, portada_actual)
+        return {"ok": True}
 
     try:
         storage.borrar_archivo(portada_actual)

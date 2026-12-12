@@ -53,6 +53,17 @@ async def nuevo_registro(
     return {"ok": True}
 
 
+def _secreto_mencion_valido(secreto: str) -> bool:
+    try:
+        resp = deps.cliente_para_webhook().rpc(
+            "verificar_secreto_mencion", {"p_secret": secreto}
+        ).execute()
+    except Exception:
+        logger.exception("No se pudo validar el secreto de menciones contra Supabase")
+        return False
+    return resp.data is True
+
+
 @router.post("/mencion-chat")
 async def mencion_chat(
     request: Request,
@@ -69,7 +80,10 @@ async def mencion_chat(
     logueado de la app (es Postgres), así que no hay Authorization:
     Bearer — el secreto va en un header propio.
     """
-    if not settings.MENCION_WEBHOOK_SECRET or x_webhook_secret != settings.MENCION_WEBHOOK_SECRET:
+    # El secreto ya no vive en Render: lo valida la propia base contra el
+    # que guarda en Vault (ver sql/024_seguridad_chat_y_secreto.sql). Así
+    # rotarlo es solo correr SQL, y el valor nunca sale de Supabase.
+    if not x_webhook_secret or not _secreto_mencion_valido(x_webhook_secret):
         raise HTTPException(status_code=401, detail="Secreto inválido")
 
     try:

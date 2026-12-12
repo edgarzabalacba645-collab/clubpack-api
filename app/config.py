@@ -115,6 +115,8 @@ class Settings:
     # BACKEND_INTERNAL_SECRET (que viaja Backend -> Postgres), este va
     # en sentido contrario: Postgres llama a ESTE backend, por eso acá
     # sí hace falta el valor en texto plano en vez de un hash.
+    # YA NO SE USA (12/12/2026): el secreto se valida contra Vault desde la
+    # base (sql/024). Queda leída solo para no romper un .env viejo.
     MENCION_WEBHOOK_SECRET = _env("MENCION_WEBHOOK_SECRET")
 
     # --- Balance de uso de Cloudflare R2 (panel de Admin) ---

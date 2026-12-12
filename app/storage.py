@@ -10,6 +10,7 @@ cambiando st.secrets/st.cache_resource por config.py/lru_cache.
 """
 
 import io
+import re
 import uuid
 from datetime import datetime
 from functools import lru_cache
@@ -20,6 +21,21 @@ from botocore.client import Config
 from botocore.exceptions import ClientError
 
 from .config import settings
+
+
+# Formatos exactos de las keys que genera este mismo backend. Sirven para
+# no firmar ni borrar nunca una key que llegó desde la base de datos con
+# otra forma (p.ej. un mensaje de chat cuyo "audio" apunta a un tema del
+# catálogo, armado a mano llamando a Supabase sin pasar por la app).
+_RE_AUDIO_CHAT = re.compile(r"^chat-audios/[0-9a-f-]{36}\.(mp3|wav|flac)$")
+
+
+def es_audio_de_chat(key: str | None) -> bool:
+    return bool(key) and bool(_RE_AUDIO_CHAT.match(key))
+
+
+def es_portada_de(key: str | None, track_id: str) -> bool:
+    return bool(key) and bool(re.match(rf"^portadas/{re.escape(str(track_id))}\.[a-z0-9]{{2,5}}$", key))
 
 
 @lru_cache(maxsize=1)

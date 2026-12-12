@@ -108,7 +108,7 @@ def obtener_url_audio_chat(
         .execute()
     )
     fila = resp.data
-    if not fila or not fila.get("audio_storage_path"):
+    if not fila or not storage.es_audio_de_chat(fila.get("audio_storage_path")):
         raise HTTPException(status_code=404, detail="Mensaje no encontrado o sin audio adjunto.")
 
     url = storage.generar_url_descarga(fila["audio_storage_path"], expira_seg=600)
@@ -134,7 +134,13 @@ def limpiar_chat(
         return {"ok": True, "borrados": 0}
 
     for fila in filas:
-        if fila.get("audio_storage_path"):
+        ruta = fila.get("audio_storage_path")
+        if ruta and not storage.es_audio_de_chat(ruta):
+            # Nunca borrar de R2 algo que no sea un audio del chat (p.ej.
+            # un tema del catálogo "adjuntado" a mano en un mensaje).
+            logger.warning("Mensaje %s con ruta de audio ajena al chat, no se borra de R2: %s", fila["id"], ruta)
+            continue
+        if ruta:
             try:
                 storage.borrar_archivo(fila["audio_storage_path"])
             except Exception:
@@ -174,7 +180,7 @@ def analizar_audio_de_chat(
         .execute()
     )
     fila = resp.data
-    if not fila or not fila.get("audio_storage_path"):
+    if not fila or not storage.es_audio_de_chat(fila.get("audio_storage_path")):
         raise HTTPException(status_code=404, detail="Mensaje no encontrado o sin audio adjunto.")
 
     nombre_original = fila.get("audio_nombre_original") or "audio.mp3"

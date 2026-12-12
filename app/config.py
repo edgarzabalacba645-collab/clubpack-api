@@ -34,7 +34,7 @@ class Settings:
     # vieja solo como respaldo mientras siga existiendo. La publishable key
     # NO es secreta (es la misma que viaja al navegador en el frontend),
     # por eso puede ir escrita en el código.
-    SUPABASE_PUBLISHABLE_KEY_POR_DEFECTO = ""
+    SUPABASE_PUBLISHABLE_KEY_POR_DEFECTO = "sb_publishable_rOmf9d8RGfABs76-BhyZUQ_Ev7njWW4"
     SUPABASE_KEY = (
         _env("SUPABASE_PUBLISHABLE_KEY")
         or SUPABASE_PUBLISHABLE_KEY_POR_DEFECTO

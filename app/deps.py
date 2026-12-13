@@ -11,22 +11,81 @@ ver o modificar cada quien. Este backend nunca usa la service_role key.
 """
 
 from dataclasses import dataclass
+from functools import lru_cache
 
+import httpx
 from fastapi import Header, HTTPException, Depends
+from postgrest import SyncPostgrestClient
 from supabase import create_client, Client
 
 from .config import settings
 
 
+class ClienteBase:
+    """Lo único que el backend usa del cliente de Supabase: .table() y
+    .rpc(), con la misma forma que supabase.Client (rpc con params
+    opcional), corriendo como el usuario del token (RLS)."""
+
+    def __init__(self, postgrest: SyncPostgrestClient):
+        self._postgrest = postgrest
+
+    def table(self, nombre: str):
+        return self._postgrest.from_(nombre)
+
+    def rpc(self, fn: str, params: dict | None = None, **kwargs):
+        return self._postgrest.rpc(fn, params or {}, **kwargs)
+
+
 @dataclass
 class UsuarioAutenticado:
-    client: Client
+    # Ver ClienteBase y _cliente_del_usuario.
+    client: ClienteBase
     user_id: str
     access_token: str
 
 
-def _crear_cliente_base() -> Client:
+# MEMORIA (13/12/2026, aviso de Render "exceeded its memory limit"
+# escuchando, sin subir nada): antes cada pedido creaba un cliente de
+# Supabase completo (create_client: auth + base + storage + funciones,
+# cada uno con su propia conexión HTTPS y sus certificados). Escuchar
+# dispara muchos pedidos juntos (la URL del tema y una por cada portada
+# que aparece en pantalla), y medido con 40 pedidos a la vez el proceso
+# pasaba de ~50MB a ~720MB solo por eso, sin bajar después. Sumado a los
+# ~300MB fijos de librosa (ver audio.precalentar_librosa) superaba los
+# 512MB del plan gratis. Ahora hay UNA conexión compartida para todo el
+# server y cada pedido solo arma un objeto liviano con sus propios
+# encabezados (el token del usuario), así que RLS sigue funcionando
+# igual: cada consulta sale con el token de quien la pidió.
+
+
+@lru_cache(maxsize=1)
+def _cliente_base() -> Client:
+    """Cliente único, solo para validar tokens (auth.get_user(token) no
+    guarda nada del usuario en el cliente, así que se puede compartir)."""
     return create_client(settings.SUPABASE_URL, settings.SUPABASE_KEY)
+
+
+@lru_cache(maxsize=1)
+def _sesion_http() -> httpx.Client:
+    """Conexión HTTPS compartida para las consultas a la base. httpx.Client
+    se puede usar desde varios hilos a la vez."""
+    return httpx.Client(
+        timeout=httpx.Timeout(120.0),
+        follow_redirects=True,
+        http2=True,
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+    )
+
+
+def _cliente_del_usuario(token: str) -> ClienteBase:
+    return ClienteBase(SyncPostgrestClient(
+        f"{settings.SUPABASE_URL.rstrip('/')}/rest/v1",
+        headers={
+            "apikey": settings.SUPABASE_KEY,
+            "Authorization": f"Bearer {token}",
+        },
+        http_client=_sesion_http(),
+    ))
 
 
 def get_usuario_actual(authorization: str | None = Header(default=None)) -> UsuarioAutenticado:
@@ -37,21 +96,17 @@ def get_usuario_actual(authorization: str | None = Header(default=None)) -> Usua
     if not token:
         raise HTTPException(status_code=401, detail="Token vacío")
 
-    client = _crear_cliente_base()
-
     # Valida el token contra Supabase Auth y de paso obtiene el user id.
     try:
-        respuesta = client.auth.get_user(token)
+        respuesta = _cliente_base().auth.get_user(token)
     except Exception:
         raise HTTPException(status_code=401, detail="Token inválido o vencido")
 
     if respuesta is None or respuesta.user is None:
         raise HTTPException(status_code=401, detail="Token inválido o vencido")
 
-    # A partir de acá, toda consulta por este client corre como este usuario (RLS).
-    client.postgrest.auth(token)
-
-    return UsuarioAutenticado(client=client, user_id=respuesta.user.id, access_token=token)
+    # Toda consulta por este client corre como este usuario (RLS).
+    return UsuarioAutenticado(client=_cliente_del_usuario(token), user_id=respuesta.user.id, access_token=token)
 
 
 def requiere_acceso_activo(
@@ -129,4 +184,4 @@ def cliente_para_webhook() -> Client:
     secreto interno (BACKEND_INTERNAL_SECRET) antes de escribir algo — ese
     secreto, no este cliente, es lo que realmente protege la operación.
     """
-    return _crear_cliente_base()
+    return create_client(settings.SUPABASE_URL, settings.SUPABASE_KEY)

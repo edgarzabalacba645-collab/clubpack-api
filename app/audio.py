@@ -175,14 +175,13 @@ def precalentar_librosa() -> None:
 # Nivelado de volumen (EBU R128 / loudnorm de ffmpeg), para que un tema
 # grabado bajo y uno masterizado fuerte no suenen a volúmenes muy
 # distintos uno atrás del otro en una sesión de DJ:
-#   -8.8 LUFS integrado → volumen de tema de baile para pasar en
-#                         boliche (pedido de Edgar, 15/12/2026; -8.8 es
-#                         lo que mide su tema de referencia, "Bésame
-#                         Despacio" de Dale Q' Va). Antes
-#                         era -14 (estándar de Spotify/YouTube), pero los
-#                         masters de baile vienen entre -6 y -9, así que
-#                         los temas nivelados quedaban unos 4 dB más bajos
-#                         que el resto. Si un tema bajo no puede subir
+#   -12 LUFS integrado  → elegido por Edgar el 15/12/2026: a -8,8 (lo
+#                         que mide su tema de referencia, "Bésame
+#                         Despacio") los temas sonaban "inflados", y -14
+#                         (estándar de Spotify/YouTube) le quedaba bajo.
+#                         A -12 la mayoría de los temas se BAJAN, así que
+#                         el limitador casi no recorta picos y conservan
+#                         su golpe; queda 2 dB arriba de Spotify. Si un tema bajo no puede subir
 #                         hasta acá sin pasar el pico de abajo, loudnorm
 #                         pasa solo a modo dinámico (limita los picos).
 #   -1.0 dBTP de pico    → deja margen para que la reencodeada a MP3 no
@@ -191,7 +190,7 @@ def precalentar_librosa() -> None:
 #                         cualquier códec con pérdida).
 #   11 LU de rango       → el valor por default recomendado en la norma
 #                         EBU R128, no comprime la dinámica del tema.
-LOUDNORM_I = -8.8
+LOUDNORM_I = -12.0
 LOUDNORM_TP = -1.0
 LOUDNORM_LRA = 11.0
 
@@ -384,11 +383,12 @@ def _compensar_limitador(
             "transcodificar_a_mp3_320: con ganancia %+.2f dB queda en %.1f LUFS (faltan %.2f dB)",
             ganancia, medido, faltante,
         )
-        if faltante <= 0.25:
+        if abs(faltante) <= 0.25:
             break
-        extra += faltante * 1.5
+        # Si se pasó (la estimación inicial sobró), se baja lo que sobra.
+        extra += faltante * 1.5 if faltante > 0 else faltante
         filtro_nuevo, ganancia_nueva, _ = _filtro_ganancia_fija(medicion, extra_db=extra)
-        if ganancia_nueva <= ganancia + 0.05:
+        if faltante > 0 and ganancia_nueva <= ganancia + 0.05:
             # Ya está en el tope de limitado: no se puede subir más sin
             # aplastar el tema, queda un poco por debajo del objetivo.
             break

@@ -234,6 +234,14 @@ EQ_TOLERANCIA_DB = 1.5
 EQ_MAX_DB = 2.0
 EQ_FRECUENCIA_GRAVES = 120
 EQ_FRECUENCIA_AGUDOS = 5000
+# Medios (agregado el 15/12/2026, a pedido de Edgar): graves y agudos se
+# miden respecto de los medios, así que cuando los DOS se desvían para el
+# mismo lado, lo que en realidad está corrido son los medios. Esa parte
+# común se corrige directo en los medios con un filtro amplio (2 octavas,
+# ~350 a 2.800 Hz) centrado acá, en vez de mover los dos extremos; lo que
+# sobra se corrige con los estantes como antes.
+EQ_FRECUENCIA_MEDIOS = 1000
+EQ_ANCHO_MEDIOS_OCTAVAS = 2
 
 
 def _medir_bandas(ruta: Path, recorte_fin_seg: float | None = None) -> tuple[float, float] | None:
@@ -295,17 +303,34 @@ def _filtro_ecualizacion(ruta: Path, recorte_fin_seg: float | None) -> tuple[str
         return None, None
     desvio_graves = bandas[0] - EQ_REF_GRAVES_DB
     desvio_agudos = bandas[1] - EQ_REF_AGUDOS_DB
+    # Parte común de los dos desvíos (mismo signo): medios corridos. Si
+    # graves y agudos quedan los dos por debajo de la referencia respecto
+    # de los medios, sobran medios (y al revés).
+    comun = 0.0
+    if desvio_graves * desvio_agudos > 0:
+        comun = math.copysign(min(abs(desvio_graves), abs(desvio_agudos)), desvio_graves)
+    m = _correccion_eq(-comun) if abs(comun) > EQ_TOLERANCIA_DB else 0.0
+    if m:
+        # La parte común ya quedó a cargo de los medios (con la misma
+        # regla de corregir la mitad); los estantes solo ven lo que sobra.
+        desvio_graves -= comun
+        desvio_agudos -= comun
     g = _correccion_eq(desvio_graves)
     a = _correccion_eq(desvio_agudos)
     logger.info(
-        "ecualización: graves %+.1f dB y agudos %+.1f dB respecto de la referencia → graves %+.1f, agudos %+.1f",
-        desvio_graves, desvio_agudos, g, a,
+        "ecualización: graves %+.1f dB y agudos %+.1f dB respecto de la referencia → graves %+.1f, medios %+.1f, agudos %+.1f",
+        bandas[0] - EQ_REF_GRAVES_DB, bandas[1] - EQ_REF_AGUDOS_DB, g, m, a,
     )
     partes = []
     filtros = []
     if g:
         filtros.append(f"bass=g={g}:f={EQ_FRECUENCIA_GRAVES}")
         partes.append(f"graves {g:+.1f} dB".replace(".", ",").replace("-", "−"))
+    if m:
+        filtros.append(
+            f"equalizer=f={EQ_FRECUENCIA_MEDIOS}:t=o:w={EQ_ANCHO_MEDIOS_OCTAVAS}:g={m}"
+        )
+        partes.append(f"medios {m:+.1f} dB".replace(".", ",").replace("-", "−"))
     if a:
         filtros.append(f"treble=g={a}:f={EQ_FRECUENCIA_AGUDOS}")
         partes.append(f"agudos {a:+.1f} dB".replace(".", ",").replace("-", "−"))

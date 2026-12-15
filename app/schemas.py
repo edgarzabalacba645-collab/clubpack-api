@@ -119,6 +119,8 @@ class TrackPendienteVolumen(BaseModel):
     titulo: str
     # Nombre del género, para elegir tandas por género en Admin.
     genero: str | None = None
+    artista_original: str | None = None
+    remixer: str | None = None
 
 
 class PendientesVolumenResponse(BaseModel):

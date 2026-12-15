@@ -693,7 +693,7 @@ def listar_pendientes_volumen(usuario: UsuarioAutenticado = Depends(requiere_adm
     while True:
         resp = (
             usuario.client.table("tracks")
-            .select("id, titulo, generos(nombre)")
+            .select("id, titulo, artista_original, remixer, generos(nombre)")
             .or_(f"loudness_lufs.is.null,loudness_lufs.neq.{audio.LOUDNORM_I}")
             .eq("estado", "activo")
             .order("fecha_subida", desc=False)
@@ -708,7 +708,13 @@ def listar_pendientes_volumen(usuario: UsuarioAutenticado = Depends(requiere_adm
         desde += 1000
     return PendientesVolumenResponse(
         tracks=[
-            {"id": f["id"], "titulo": f["titulo"], "genero": (f.get("generos") or {}).get("nombre")}
+            {
+                "id": f["id"],
+                "titulo": f["titulo"],
+                "artista_original": f.get("artista_original"),
+                "remixer": f.get("remixer"),
+                "genero": (f.get("generos") or {}).get("nombre"),
+            }
             for f in filas
         ]
     )

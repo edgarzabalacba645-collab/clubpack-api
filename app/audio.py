@@ -175,17 +175,21 @@ def precalentar_librosa() -> None:
 # Nivelado de volumen (EBU R128 / loudnorm de ffmpeg), para que un tema
 # grabado bajo y uno masterizado fuerte no suenen a volúmenes muy
 # distintos uno atrás del otro en una sesión de DJ:
-#   -14 LUFS integrado  → el mismo estándar que usan Spotify/YouTube
-#                         Music para música comercial; la mayoría de
-#                         los temas de baile ya vienen masterizados
-#                         cerca de ahí, así que el ajuste suele ser chico.
+#   -9 LUFS integrado   → volumen de tema de baile para pasar en
+#                         boliche (pedido de Edgar, 15/12/2026). Antes
+#                         era -14 (estándar de Spotify/YouTube), pero los
+#                         masters de baile vienen entre -6 y -9, así que
+#                         los temas nivelados quedaban unos 4 dB más bajos
+#                         que el resto. Si un tema bajo no puede subir
+#                         hasta acá sin pasar el pico de abajo, loudnorm
+#                         pasa solo a modo dinámico (limita los picos).
 #   -1.0 dBTP de pico    → deja margen para que la reencodeada a MP3 no
 #                         termine generando picos por encima de 0dBFS
 #                         (los "picos entre muestras" que puede sumar
 #                         cualquier códec con pérdida).
 #   11 LU de rango       → el valor por default recomendado en la norma
 #                         EBU R128, no comprime la dinámica del tema.
-LOUDNORM_I = -14.0
+LOUDNORM_I = -9.0
 LOUDNORM_TP = -1.0
 LOUDNORM_LRA = 11.0
 

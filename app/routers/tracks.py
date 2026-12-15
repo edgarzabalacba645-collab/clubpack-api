@@ -676,23 +676,36 @@ def fijar_portada_generica_track(
 @router.get("/admin/pendientes-volumen", response_model=PendientesVolumenResponse)
 def listar_pendientes_volumen(usuario: UsuarioAutenticado = Depends(requiere_admin)):
     """
-    Temas activos subidos antes de que existiera el nivelado de volumen
-    (ver audio.py::transcodificar_a_mp3_320 / sql/023_nivelado_volumen.sql)
-    — loudness_lufs null. AdminPage los lista y llama a
+    Temas activos que no están al objetivo de volumen actual
+    (audio.LOUDNORM_I): los subidos antes de que existiera el nivelado
+    (loudness_lufs null, ver sql/023_nivelado_volumen.sql) y los
+    nivelados a un objetivo anterior (-14 LUFS hasta el 15/12/2026). AdminPage los lista y llama a
     /tracks/{id}/nivelar-volumen uno por vez para ir resolviendo el
     backfill, mismo patrón que los pendientes de peaks/portada de más
     arriba (de a uno, no en paralelo, para no competir por memoria en el
     plan gratis de Render con ffmpeg corriendo varias veces junto).
     """
-    resp = (
-        usuario.client.table("tracks")
-        .select("id, titulo")
-        .is_("loudness_lufs", "null")
-        .eq("estado", "activo")
-        .order("fecha_subida", desc=False)
-        .execute()
-    )
-    return PendientesVolumenResponse(tracks=resp.data or [])
+    # De a 1000: Supabase corta cada respuesta en 1000 filas sin avisar,
+    # y con el cambio de objetivo pasan a ser pendientes todos los temas.
+    filas: list[dict] = []
+    desde = 0
+    while True:
+        resp = (
+            usuario.client.table("tracks")
+            .select("id, titulo")
+            .or_(f"loudness_lufs.is.null,loudness_lufs.neq.{audio.LOUDNORM_I}")
+            .eq("estado", "activo")
+            .order("fecha_subida", desc=False)
+            .order("id", desc=False)
+            .range(desde, desde + 999)
+            .execute()
+        )
+        lote = resp.data or []
+        filas.extend(lote)
+        if len(lote) < 1000:
+            break
+        desde += 1000
+    return PendientesVolumenResponse(tracks=filas)
 
 
 @router.post("/{track_id}/nivelar-volumen", response_model=TrackOut)

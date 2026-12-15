@@ -117,6 +117,8 @@ class PendientesPortadaResponse(BaseModel):
 class TrackPendienteVolumen(BaseModel):
     id: str
     titulo: str
+    # Nombre del género, para elegir tandas por género en Admin.
+    genero: str | None = None
 
 
 class PendientesVolumenResponse(BaseModel):

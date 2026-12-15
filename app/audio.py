@@ -193,6 +193,47 @@ LOUDNORM_I = -9.0
 LOUDNORM_TP = -1.0
 LOUDNORM_LRA = 11.0
 
+# Cómo se aplica el nivelado (cambio del 15/12/2026, a pedido de Edgar:
+# "da la sensación de que los temas se suben y se bajan"). Antes la
+# segunda pasada era loudnorm con linear=true, pero cuando un tema no
+# podía llegar al objetivo sin pasar el pico (casi siempre a -9 LUFS),
+# loudnorm caía solo a modo DINÁMICO: un control automático de volumen
+# que va subiendo y bajando la ganancia cada pocos segundos. Medido en
+# "Nueve Y Media (En Vivo)": la ganancia variaba de +4,6 a +13,3 dB a lo
+# largo del tema — eso es el "sube y baja" que se escuchaba.
+#
+# Ahora: UNA ganancia fija para todo el tema (la que hace falta para
+# llegar al objetivo) + un limitador rápido que solo agarra los picos
+# (milisegundos), así la forma del tema (intro más baja, subidas,
+# final) queda igual que en el original. Para no aplastar temas con
+# picos muy altos, el limitador trabaja como mucho LIMITE_MAX_DB; si
+# hiciera falta más, el tema queda un poco por debajo del objetivo en
+# vez de sonar aplastado.
+LIMITE_MAX_DB = 6.0
+# Techo de muestras del limitador: un poco por debajo de LOUDNORM_TP
+# porque alimiter mira muestras, no picos "entre muestras", y el MP3
+# puede sumar algo al reencodear.
+LIMITADOR_TECHO_DB = -2.0
+
+
+def _filtro_ganancia_fija(medicion: dict[str, float]) -> tuple[str, float]:
+    """
+    Arma el filtro de ffmpeg de ganancia fija + limitador de picos (ver
+    el comentario de LIMITE_MAX_DB). Devuelve (filtro, ganancia_db).
+    """
+    ganancia = LOUDNORM_I - medicion["input_i"]
+    pico_resultante = medicion["input_tp"] + ganancia
+    limitado = pico_resultante - LIMITADOR_TECHO_DB
+    if limitado > LIMITE_MAX_DB:
+        ganancia -= limitado - LIMITE_MAX_DB
+    ganancia = round(ganancia, 2)
+    techo = 10 ** (LIMITADOR_TECHO_DB / 20)
+    filtro = (
+        f"volume={ganancia}dB,"
+        f"alimiter=limit={techo:.4f}:attack=5:release=50:level=false:latency=true"
+    )
+    return filtro, ganancia
+
 
 def _medir_loudness(ruta: Path, recorte_fin_seg: float | None = None) -> dict[str, float] | None:
     """
@@ -343,20 +384,18 @@ def transcodificar_a_mp3_320(
         medicion = _medir_loudness(ruta_entrada, recorte_fin_seg=recorte_fin_seg)
         logger.info("transcodificar_a_mp3_320: medición de volumen lista — %s", _memoria_mb())
 
+    # Solo se toca el volumen con una medición válida: ganancia fija +
+    # limitador de picos (ver _filtro_ganancia_fija). Sin medición
+    # (silencioso/corrupto) se convierte tal cual, sin nivelar — antes
+    # caía a loudnorm dinámico a ciegas, que es justo lo que hacía subir
+    # y bajar el volumen dentro del tema.
     filtro_audio = None
-    if not excluir_nivelado:
-        filtro_audio = f"loudnorm=I={LOUDNORM_I}:TP={LOUDNORM_TP}:LRA={LOUDNORM_LRA}"
-        if medicion:
-            # Segunda pasada con los valores medidos (linear=true): un
-            # único corrimiento de ganancia prolijo. Si el corrimiento
-            # necesario fuera demasiado grande para hacerse sin recortar
-            # picos, ffmpeg cae solo a modo dinámico (gating) en vez de
-            # romper — ver su propia doc del filtro loudnorm.
-            filtro_audio += (
-                f":measured_I={medicion['input_i']}:measured_TP={medicion['input_tp']}"
-                f":measured_LRA={medicion['input_lra']}:measured_thresh={medicion['input_thresh']}"
-                f":offset={medicion['target_offset']}:linear=true"
-            )
+    if not excluir_nivelado and medicion:
+        filtro_audio, ganancia = _filtro_ganancia_fija(medicion)
+        logger.info(
+            "transcodificar_a_mp3_320: volumen medido %.1f LUFS (pico %.1f dBTP) → ganancia fija %+.2f dB",
+            medicion["input_i"], medicion["input_tp"], ganancia,
+        )
 
     comando = ["ffmpeg", "-y"]
     if recorte_fin_seg is not None:

@@ -210,7 +210,16 @@ LOUDNORM_LRA = 11.0
 # picos muy altos, el limitador trabaja como mucho LIMITE_MAX_DB; si
 # hiciera falta más, el tema queda un poco por debajo del objetivo en
 # vez de sonar aplastado.
-LIMITE_MAX_DB = 6.0
+# 15/12/2026: bajado de 6 a 2 dB y release de 50 a 20 ms. Edgar volvió a
+# notar "sube y baja" en temas de cuarteto nivelados a -12: con temas
+# dinámicos (en vivo) que necesitan subir, el limitador trabajaba varios
+# dB en cada golpe de bombo y tardaba en soltar, así que el resto del tema
+# bajaba y subía a cada golpe. Medido con bombo + colchón: 6 dB de
+# limitado con release 50 ms movían el colchón 2,3 dB; 2 dB con release
+# 20 ms lo mueven 0,1 dB (no se oye). Si un tema necesitaría más que eso
+# para llegar al objetivo, queda un poco por debajo en vez de "respirar".
+LIMITE_MAX_DB = 2.0
+LIMITADOR_RELEASE_MS = 20
 # Techo de muestras del limitador: un poco por debajo de LOUDNORM_TP
 # porque alimiter mira muestras, no picos "entre muestras", y el MP3
 # puede sumar algo al reencodear.
@@ -355,7 +364,7 @@ def _filtro_ganancia_fija(medicion: dict[str, float], extra_db: float = 0.0) -> 
     techo = 10 ** (LIMITADOR_TECHO_DB / 20)
     filtro = (
         f"volume={ganancia}dB,"
-        f"alimiter=limit={techo:.4f}:attack=5:release=50:level=false:latency=true"
+        f"alimiter=limit={techo:.4f}:attack=5:release={LIMITADOR_RELEASE_MS}:level=false:latency=true"
     )
     return filtro, ganancia, max(0.0, medicion["input_tp"] + ganancia - LIMITADOR_TECHO_DB)
 

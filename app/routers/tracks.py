@@ -22,6 +22,7 @@ from ..schemas import (
     DescargaMultipleResponse,
     DescargaUrlResponse,
     DuplicadoCandidato,
+    NivelarVolumenResponse,
     PendientesPeaksResponse,
     PendientesPortadaResponse,
     PendientesVolumenResponse,
@@ -708,7 +709,7 @@ def listar_pendientes_volumen(usuario: UsuarioAutenticado = Depends(requiere_adm
     return PendientesVolumenResponse(tracks=filas)
 
 
-@router.post("/{track_id}/nivelar-volumen", response_model=TrackOut)
+@router.post("/{track_id}/nivelar-volumen", response_model=NivelarVolumenResponse)
 def nivelar_volumen_track(
     track_id: str,
     usuario: UsuarioAutenticado = Depends(requiere_admin),
@@ -755,7 +756,8 @@ def nivelar_volumen_track(
             raise HTTPException(status_code=502, detail=f"No se pudo bajar el audio de R2: {e}")
 
         try:
-            ruta_final, aviso, nivelado = audio.transcodificar_a_mp3_320(ruta_original, ruta_nivelada)
+            info: dict = {}
+            ruta_final, aviso, nivelado = audio.transcodificar_a_mp3_320(ruta_original, ruta_nivelada, info=info)
         except RuntimeError as e:
             raise HTTPException(status_code=422, detail=f"No se pudo nivelar el volumen: {e}")
 
@@ -781,7 +783,7 @@ def nivelar_volumen_track(
         if not resp2.data:
             raise HTTPException(status_code=400, detail="No se pudo guardar el volumen nivelado.")
 
-        return TrackOut(**resp2.data[0])
+        return NivelarVolumenResponse(**resp2.data[0], ecualizacion=info.get("ecualizacion"))
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         audio.liberar_memoria_al_sistema()

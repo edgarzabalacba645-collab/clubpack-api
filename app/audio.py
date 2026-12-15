@@ -217,6 +217,103 @@ LIMITE_MAX_DB = 6.0
 # puede sumar algo al reencodear.
 LIMITADOR_TECHO_DB = -2.0
 
+# Ecualización automática leve (pedido de Edgar del 15/12/2026: "para los
+# casos en que vienen pasados de graves, que lo bajen levemente, si
+# faltan agudos que le sumen un poco"). Se mide cuánto pesan los graves
+# (< 150 Hz) y los agudos (> 4 kHz) de cada tema RESPECTO de sus medios,
+# y se compara con el tema de referencia que eligió Edgar ("Bésame
+# Despacio" de Dale Q' Va): graves −3,3 dB y agudos −13,2 dB respecto de
+# los medios. Si un tema se aleja más de EQ_TOLERANCIA_DB, se corrige la
+# MITAD de la diferencia con un filtro de estante (bass / treble de
+# ffmpeg), como mucho EQ_MAX_DB, así el cambio es leve: no todos los
+# temas tienen que sonar igual a la referencia (un RKT o un tema en vivo
+# pueden tener otro balance a propósito). Se aplica en la misma pasada
+# del nivelado, ANTES del volumen, y el volumen se mide ya ecualizado.
+EQ_REF_GRAVES_DB = -3.3
+EQ_REF_AGUDOS_DB = -13.2
+EQ_TOLERANCIA_DB = 1.5
+EQ_MAX_DB = 2.0
+EQ_FRECUENCIA_GRAVES = 120
+EQ_FRECUENCIA_AGUDOS = 5000
+
+
+def _medir_bandas(ruta: Path, recorte_fin_seg: float | None = None) -> tuple[float, float] | None:
+    """
+    Mide el balance de un tema: (graves − medios, agudos − medios) en dB,
+    con el nivel promedio (RMS) de cada banda. Una sola pasada de ffmpeg
+    en mono, solo decodificando (unos segundos). None si no se pudo medir.
+    """
+    grafo = (
+        "[0:a]aformat=channel_layouts=mono,asplit=3[a][b][c];"
+        "[a]lowpass=f=150,lowpass=f=150,astats=measure_perchannel=none:measure_overall=RMS_level[oa];"
+        "[b]highpass=f=150,highpass=f=150,lowpass=f=4000,lowpass=f=4000,"
+        "astats=measure_perchannel=none:measure_overall=RMS_level[ob];"
+        "[c]highpass=f=4000,highpass=f=4000,astats=measure_perchannel=none:measure_overall=RMS_level[oc]"
+    )
+    comando = ["ffmpeg", "-hide_banner", "-nostats", "-vn"]
+    if recorte_fin_seg is not None:
+        comando += ["-to", str(recorte_fin_seg)]
+    comando += [
+        "-i", str(ruta), "-filter_complex", grafo,
+        "-map", "[oa]", "-f", "null", "-",
+        "-map", "[ob]", "-f", "null", "-",
+        "-map", "[oc]", "-f", "null", "-",
+    ]
+    resultado = subprocess.run(comando, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    salida = resultado.stderr.decode(errors="ignore")
+    # Cada astats escribe su "RMS level dB" con su número de filtro en el
+    # grafo; ordenados por ese número quedan graves, medios, agudos.
+    niveles: dict[int, float] = {}
+    for numero, valor in re.findall(r"Parsed_astats_(\d+) @ [^\]]*\] RMS level dB: (\S+)", salida):
+        try:
+            niveles[int(numero)] = float(valor)
+        except ValueError:
+            return None
+    if len(niveles) != 3:
+        logger.warning("No se pudo medir el balance de graves/agudos — %s", salida[-300:])
+        return None
+    graves, medios, agudos = (niveles[k] for k in sorted(niveles))
+    if not all(math.isfinite(v) for v in (graves, medios, agudos)):
+        return None
+    return graves - medios, agudos - medios
+
+
+def _correccion_eq(desvio: float) -> float:
+    """Ganancia de estante para un desvío respecto de la referencia (ver EQ_*)."""
+    if abs(desvio) <= EQ_TOLERANCIA_DB:
+        return 0.0
+    return round(max(-EQ_MAX_DB, min(EQ_MAX_DB, -desvio / 2)), 1)
+
+
+def _filtro_ecualizacion(ruta: Path, recorte_fin_seg: float | None) -> tuple[str | None, str | None]:
+    """
+    Devuelve (filtro_ffmpeg_o_None, descripción_para_Admin_o_None). La
+    descripción dice qué se tocó, p. ej. "graves −1,5 dB, agudos +1,0 dB"
+    o "sin cambios", para que Edgar sepa qué escuchar al probar.
+    """
+    bandas = _medir_bandas(ruta, recorte_fin_seg)
+    if bandas is None:
+        return None, None
+    desvio_graves = bandas[0] - EQ_REF_GRAVES_DB
+    desvio_agudos = bandas[1] - EQ_REF_AGUDOS_DB
+    g = _correccion_eq(desvio_graves)
+    a = _correccion_eq(desvio_agudos)
+    logger.info(
+        "ecualización: graves %+.1f dB y agudos %+.1f dB respecto de la referencia → graves %+.1f, agudos %+.1f",
+        desvio_graves, desvio_agudos, g, a,
+    )
+    partes = []
+    filtros = []
+    if g:
+        filtros.append(f"bass=g={g}:f={EQ_FRECUENCIA_GRAVES}")
+        partes.append(f"graves {g:+.1f} dB".replace(".", ",").replace("-", "−"))
+    if a:
+        filtros.append(f"treble=g={a}:f={EQ_FRECUENCIA_AGUDOS}")
+        partes.append(f"agudos {a:+.1f} dB".replace(".", ",").replace("-", "−"))
+    if not filtros:
+        return None, "sin cambios"
+    return ",".join(filtros), ", ".join(partes)
+
 
 def _filtro_ganancia_fija(medicion: dict[str, float], extra_db: float = 0.0) -> tuple[str, float, float]:
     """
@@ -240,7 +337,7 @@ def _filtro_ganancia_fija(medicion: dict[str, float], extra_db: float = 0.0) -> 
 
 
 def _compensar_limitador(
-    ruta: Path, medicion: dict[str, float], recorte_fin_seg: float | None
+    ruta: Path, medicion: dict[str, float], recorte_fin_seg: float | None, prefiltro: str | None = None
 ) -> tuple[str, float]:
     """
     El limitador, al aplastar picos, baja un poco el volumen total: en
@@ -265,7 +362,12 @@ def _compensar_limitador(
             comando += ["-to", str(recorte_fin_seg)]
         comando += [
             "-i", str(ruta),
-            "-af", f"{filtro},loudnorm=I={LOUDNORM_I}:TP={LOUDNORM_TP}:LRA={LOUDNORM_LRA}:print_format=json",
+            "-af", ",".join(
+                p for p in (
+                    prefiltro, filtro,
+                    f"loudnorm=I={LOUDNORM_I}:TP={LOUDNORM_TP}:LRA={LOUDNORM_LRA}:print_format=json",
+                ) if p
+            ),
             "-f", "null", "-",
         ]
         resultado = subprocess.run(comando, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -294,7 +396,9 @@ def _compensar_limitador(
     return filtro, ganancia
 
 
-def _medir_loudness(ruta: Path, recorte_fin_seg: float | None = None) -> dict[str, float] | None:
+def _medir_loudness(
+    ruta: Path, recorte_fin_seg: float | None = None, prefiltro: str | None = None
+) -> dict[str, float] | None:
     """
     Primera pasada de ffmpeg (solo mide, no genera ningún archivo): corre
     el filtro loudnorm en modo "print_format=json" para obtener la
@@ -321,7 +425,8 @@ def _medir_loudness(ruta: Path, recorte_fin_seg: float | None = None) -> dict[st
         comando += ["-to", str(recorte_fin_seg)]
     comando += [
         "-i", str(ruta),
-        "-af", f"loudnorm=I={LOUDNORM_I}:TP={LOUDNORM_TP}:LRA={LOUDNORM_LRA}:print_format=json",
+        "-af", (f"{prefiltro}," if prefiltro else "")
+        + f"loudnorm=I={LOUDNORM_I}:TP={LOUDNORM_TP}:LRA={LOUDNORM_LRA}:print_format=json",
         "-f", "null", "-",
     ]
     resultado = subprocess.run(
@@ -368,7 +473,7 @@ NIVELADO_DURACION_MAX_SEG = 25 * 60
 
 
 def transcodificar_a_mp3_320(
-    ruta_entrada: Path, ruta_salida: Path, recorte_fin_seg: float | None = None
+    ruta_entrada: Path, ruta_salida: Path, recorte_fin_seg: float | None = None, info: dict | None = None
 ) -> tuple[Path, str | None, bool]:
     """
     Convierte cualquier audio soportado por ffmpeg a MP3 CBR 320kbps,
@@ -439,8 +544,15 @@ def transcodificar_a_mp3_320(
             "se subió sin nivelar el volumen a propósito, para no sumarle esa pasada extra al servidor."
         )
         logger.info("transcodificar_a_mp3_320: %s (%ss) — %s", aviso, duracion, _memoria_mb())
-    else:
-        medicion = _medir_loudness(ruta_entrada, recorte_fin_seg=recorte_fin_seg)
+    filtro_eq = None
+    if not excluir_nivelado:
+        # Ecualización leve (ver EQ_*): se decide primero, así el volumen
+        # se mide sobre el audio ya ecualizado. `info`, si viene, recibe la
+        # descripción para mostrarla en Admin.
+        filtro_eq, descripcion_eq = _filtro_ecualizacion(ruta_entrada, recorte_fin_seg)
+        if info is not None:
+            info["ecualizacion"] = descripcion_eq
+        medicion = _medir_loudness(ruta_entrada, recorte_fin_seg=recorte_fin_seg, prefiltro=filtro_eq)
         logger.info("transcodificar_a_mp3_320: medición de volumen lista — %s", _memoria_mb())
 
     # Solo se toca el volumen con una medición válida: ganancia fija +
@@ -450,7 +562,9 @@ def transcodificar_a_mp3_320(
     # y bajar el volumen dentro del tema.
     filtro_audio = None
     if not excluir_nivelado and medicion:
-        filtro_audio, ganancia = _compensar_limitador(ruta_entrada, medicion, recorte_fin_seg)
+        filtro_audio, ganancia = _compensar_limitador(ruta_entrada, medicion, recorte_fin_seg, prefiltro=filtro_eq)
+        if filtro_eq:
+            filtro_audio = f"{filtro_eq},{filtro_audio}"
         logger.info(
             "transcodificar_a_mp3_320: volumen medido %.1f LUFS (pico %.1f dBTP) → ganancia fija %+.2f dB",
             medicion["input_i"], medicion["input_tp"], ganancia,

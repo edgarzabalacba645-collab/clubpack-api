@@ -195,3 +195,9 @@ class PedidoCambioLicenciaRequest(BaseModel):
 
     tipo_licencia: Literal["simple", "dj"]
     comentario: str | None = None
+
+
+class NivelarVolumenResponse(TrackOut):
+    # Qué corrigió la ecualización automática (ver audio.EQ_*), p. ej.
+    # "graves −1,5 dB" o "sin cambios"; None si no se pudo medir.
+    ecualizacion: str | None = None

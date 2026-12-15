@@ -390,26 +390,9 @@ def _compensar_limitador(
     extra = round(limitado * 0.3 * 1.5, 2)
     filtro, ganancia, _ = _filtro_ganancia_fija(medicion, extra_db=extra)
     for _ in range(2):
-        comando = ["ffmpeg", "-vn"]
-        if recorte_fin_seg is not None:
-            comando += ["-to", str(recorte_fin_seg)]
-        comando += [
-            "-i", str(ruta),
-            "-af", ",".join(
-                p for p in (
-                    prefiltro, filtro,
-                    f"loudnorm=I={LOUDNORM_I}:TP={LOUDNORM_TP}:LRA={LOUDNORM_LRA}:print_format=json",
-                ) if p
-            ),
-            "-f", "null", "-",
-        ]
-        resultado = subprocess.run(comando, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        salida = resultado.stderr.decode(errors="ignore")
-        coincidencia = re.search(r"\{\s*\"input_i\".*?\}", salida, re.DOTALL)
-        try:
-            medido = float(json.loads(coincidencia.group(0))["input_i"]) if coincidencia else None
-        except (json.JSONDecodeError, ValueError, KeyError):
-            medido = None
+        filtros = ",".join(p for p in (prefiltro, filtro) if p)
+        medicion_con_filtro = _medir_ebur128(ruta, recorte_fin_seg, filtros)
+        medido = medicion_con_filtro[0] if medicion_con_filtro else None
         if medido is None or not math.isfinite(medido):
             break
         faltante = LOUDNORM_I - medido
@@ -430,14 +413,55 @@ def _compensar_limitador(
     return filtro, ganancia
 
 
+# Medición de volumen con el filtro ebur128 en vez de loudnorm: da los
+# mismos dos números que se usan (volumen integrado y pico real) pero
+# ffmpeg ocupa la mitad de memoria. loudnorm, aun cuando solo mide,
+# remuestrea todo a 192 kHz y en pruebas llegaba a ~108 MB por pasada
+# contra ~53 MB de ebur128 (decodificar solo ya son ~50 MB). En el plan
+# gratis de Render (512 MB, con el proceso de Python ya ocupando buena
+# parte) esa diferencia fue lo que reinició el servidor el 15/12/2026
+# mientras se renivelaba el catálogo por tandas.
+EBUR128_SIN_SONIDO = -69.9
+
+
+def _medir_ebur128(
+    ruta: Path, recorte_fin_seg: float | None = None, filtros: str | None = None
+) -> tuple[float, float] | None:
+    """Devuelve (volumen integrado en LUFS, pico real en dBTP), o None si
+    no se pudo medir (archivo corrupto o silencioso)."""
+    comando = ["ffmpeg", "-nostats", "-vn"]
+    if recorte_fin_seg is not None:
+        comando += ["-to", str(recorte_fin_seg)]
+    comando += [
+        "-i", str(ruta),
+        "-af", (f"{filtros}," if filtros else "") + "ebur128=peak=true:framelog=quiet",
+        "-f", "null", "-",
+    ]
+    resultado = subprocess.run(comando, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    salida = resultado.stderr.decode(errors="ignore")
+    resumen = salida[salida.rfind("Summary:"):] if "Summary:" in salida else ""
+    i = re.search(r"\bI:\s+(-?[\d.]+|-?inf)\s+LUFS", resumen)
+    pico = re.search(r"\bPeak:\s+(-?[\d.]+|-?inf)\s+dBFS", resumen)
+    if not i or not pico:
+        logger.warning("No se pudo medir el volumen del audio (ebur128 sin resumen) — %s", salida[-300:])
+        return None
+    try:
+        valor_i, valor_pico = float(i.group(1)), float(pico.group(1))
+    except ValueError:
+        return None
+    if not (math.isfinite(valor_i) and math.isfinite(valor_pico)) or valor_i <= EBUR128_SIN_SONIDO:
+        logger.warning("Medición de volumen no numérica (tema silencioso o muy corto) — I=%s pico=%s", valor_i, valor_pico)
+        return None
+    return valor_i, valor_pico
+
+
 def _medir_loudness(
     ruta: Path, recorte_fin_seg: float | None = None, prefiltro: str | None = None
 ) -> dict[str, float] | None:
     """
-    Primera pasada de ffmpeg (solo mide, no genera ningún archivo): corre
-    el filtro loudnorm en modo "print_format=json" para obtener la
-    sonoridad real del tema (input_i/input_tp/input_lra/input_thresh) y
-    cuánto ajuste haría falta (target_offset). Con esos datos, la
+    Primera pasada de ffmpeg (solo mide, no genera ningún archivo): mide
+    con ebur128 (ver _medir_ebur128) la sonoridad real del tema
+    (input_i) y su pico real (input_tp). Con esos datos, la
     segunda pasada (más abajo) puede aplicar un ajuste LINEAL de
     ganancia en vez de la compresión dinámica que aplicaría loudnorm a
     ciegas con una sola pasada — un solo corrimiento de volumen prolijo,
@@ -454,47 +478,10 @@ def _medir_loudness(
     silencioso, etc.) — quien llama debe degradar con gracia a "no
     normalizar" en vez de romper la subida por esto.
     """
-    comando = ["ffmpeg", "-vn"]
-    if recorte_fin_seg is not None:
-        comando += ["-to", str(recorte_fin_seg)]
-    comando += [
-        "-i", str(ruta),
-        "-af", (f"{prefiltro}," if prefiltro else "")
-        + f"loudnorm=I={LOUDNORM_I}:TP={LOUDNORM_TP}:LRA={LOUDNORM_LRA}:print_format=json",
-        "-f", "null", "-",
-    ]
-    resultado = subprocess.run(
-        comando,
-        # "-f null -" no escribe nada útil en stdout (el muxer "null"
-        # descarta todo) — no hace falta bufferearlo. El bloque JSON que
-        # se busca más abajo viene siempre por stderr. "-vn" de paso:
-        # esta pasada es solo para medir el AUDIO, no hace falta que
-        # ffmpeg además decodifique una carátula embebida si el archivo
-        # trae una.
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    salida = resultado.stderr.decode(errors="ignore")
-    coincidencia = re.search(r"\{\s*\"input_i\".*?\}", salida, re.DOTALL)
-    if not coincidencia:
-        logger.warning("No se pudo medir el volumen del audio (sin bloque JSON de loudnorm) — %s", salida[-300:])
+    medicion = _medir_ebur128(ruta, recorte_fin_seg, prefiltro)
+    if medicion is None:
         return None
-    try:
-        datos = json.loads(coincidencia.group(0))
-        valores = {clave: float(valor) for clave, valor in datos.items() if clave != "normalization_type"}
-    except (json.JSONDecodeError, ValueError):
-        logger.warning("No se pudo interpretar la medición de volumen del audio — %s", coincidencia.group(0))
-        return None
-
-    # float() parsea "nan"/"-inf"/"inf" sin tirar ValueError — pasa con
-    # un tema completamente silencioso (input_i da "-inf": no hay ningún
-    # volumen que medir ni ganancia sensata que aplicar). Pasarle eso tal
-    # cual a ffmpeg en la segunda pasada (más abajo) no degrada con
-    # gracia: tira el filtro entero y rompe la conversión completa.
-    if not all(math.isfinite(v) for v in valores.values()):
-        logger.warning("Medición de volumen no numérica (tema silencioso o muy corto) — %s", valores)
-        return None
-    return valores
+    return {"input_i": medicion[0], "input_tp": medicion[1]}
 
 
 # Por encima de esto (en la práctica, mezclas/megamixes) se EXCLUYE

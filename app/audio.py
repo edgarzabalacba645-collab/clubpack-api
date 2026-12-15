@@ -175,8 +175,10 @@ def precalentar_librosa() -> None:
 # Nivelado de volumen (EBU R128 / loudnorm de ffmpeg), para que un tema
 # grabado bajo y uno masterizado fuerte no suenen a volúmenes muy
 # distintos uno atrás del otro en una sesión de DJ:
-#   -9 LUFS integrado   → volumen de tema de baile para pasar en
-#                         boliche (pedido de Edgar, 15/12/2026). Antes
+#   -8.8 LUFS integrado → volumen de tema de baile para pasar en
+#                         boliche (pedido de Edgar, 15/12/2026; -8.8 es
+#                         lo que mide su tema de referencia, "Bésame
+#                         Despacio" de Dale Q' Va). Antes
 #                         era -14 (estándar de Spotify/YouTube), pero los
 #                         masters de baile vienen entre -6 y -9, así que
 #                         los temas nivelados quedaban unos 4 dB más bajos
@@ -189,7 +191,7 @@ def precalentar_librosa() -> None:
 #                         cualquier códec con pérdida).
 #   11 LU de rango       → el valor por default recomendado en la norma
 #                         EBU R128, no comprime la dinámica del tema.
-LOUDNORM_I = -9.0
+LOUDNORM_I = -8.8
 LOUDNORM_TP = -1.0
 LOUDNORM_LRA = 11.0
 
@@ -216,12 +218,14 @@ LIMITE_MAX_DB = 6.0
 LIMITADOR_TECHO_DB = -2.0
 
 
-def _filtro_ganancia_fija(medicion: dict[str, float]) -> tuple[str, float]:
+def _filtro_ganancia_fija(medicion: dict[str, float], extra_db: float = 0.0) -> tuple[str, float, float]:
     """
     Arma el filtro de ffmpeg de ganancia fija + limitador de picos (ver
-    el comentario de LIMITE_MAX_DB). Devuelve (filtro, ganancia_db).
+    el comentario de LIMITE_MAX_DB). `extra_db` suma ganancia para
+    compensar lo que baja el limitador (ver _compensar_limitador).
+    Devuelve (filtro, ganancia_db, db_de_limitado_estimados).
     """
-    ganancia = LOUDNORM_I - medicion["input_i"]
+    ganancia = LOUDNORM_I - medicion["input_i"] + extra_db
     pico_resultante = medicion["input_tp"] + ganancia
     limitado = pico_resultante - LIMITADOR_TECHO_DB
     if limitado > LIMITE_MAX_DB:
@@ -232,6 +236,61 @@ def _filtro_ganancia_fija(medicion: dict[str, float]) -> tuple[str, float]:
         f"volume={ganancia}dB,"
         f"alimiter=limit={techo:.4f}:attack=5:release=50:level=false:latency=true"
     )
+    return filtro, ganancia, max(0.0, medicion["input_tp"] + ganancia - LIMITADOR_TECHO_DB)
+
+
+def _compensar_limitador(
+    ruta: Path, medicion: dict[str, float], recorte_fin_seg: float | None
+) -> tuple[str, float]:
+    """
+    El limitador, al aplastar picos, baja un poco el volumen total: en
+    pruebas, temas que tenían que llegar al objetivo quedaban ~0,9 dB
+    abajo. Si el tema va a pasar por el limitador, se mide (solo
+    decodificando, sin codificar el MP3) cómo queda con el filtro y se
+    corrige la ganancia, hasta 2 veces, siempre dentro del tope
+    LIMITE_MAX_DB. Cada dB extra que se suma al limitador rinde menos de
+    1 dB de volumen, por eso se corrige un 50% de más en cada vuelta.
+    """
+    filtro, ganancia, limitado = _filtro_ganancia_fija(medicion)
+    if limitado < 0.5:
+        return filtro, ganancia
+    # Primera estimación (de las pruebas: ~0,3 dB de volumen perdido por
+    # cada dB que trabaja el limitador), así casi siempre alcanza con
+    # una o dos mediciones.
+    extra = round(limitado * 0.3 * 1.5, 2)
+    filtro, ganancia, _ = _filtro_ganancia_fija(medicion, extra_db=extra)
+    for _ in range(2):
+        comando = ["ffmpeg", "-vn"]
+        if recorte_fin_seg is not None:
+            comando += ["-to", str(recorte_fin_seg)]
+        comando += [
+            "-i", str(ruta),
+            "-af", f"{filtro},loudnorm=I={LOUDNORM_I}:TP={LOUDNORM_TP}:LRA={LOUDNORM_LRA}:print_format=json",
+            "-f", "null", "-",
+        ]
+        resultado = subprocess.run(comando, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        salida = resultado.stderr.decode(errors="ignore")
+        coincidencia = re.search(r"\{\s*\"input_i\".*?\}", salida, re.DOTALL)
+        try:
+            medido = float(json.loads(coincidencia.group(0))["input_i"]) if coincidencia else None
+        except (json.JSONDecodeError, ValueError, KeyError):
+            medido = None
+        if medido is None or not math.isfinite(medido):
+            break
+        faltante = LOUDNORM_I - medido
+        logger.info(
+            "transcodificar_a_mp3_320: con ganancia %+.2f dB queda en %.1f LUFS (faltan %.2f dB)",
+            ganancia, medido, faltante,
+        )
+        if faltante <= 0.25:
+            break
+        extra += faltante * 1.5
+        filtro_nuevo, ganancia_nueva, _ = _filtro_ganancia_fija(medicion, extra_db=extra)
+        if ganancia_nueva <= ganancia + 0.05:
+            # Ya está en el tope de limitado: no se puede subir más sin
+            # aplastar el tema, queda un poco por debajo del objetivo.
+            break
+        filtro, ganancia = filtro_nuevo, ganancia_nueva
     return filtro, ganancia
 
 
@@ -391,7 +450,7 @@ def transcodificar_a_mp3_320(
     # y bajar el volumen dentro del tema.
     filtro_audio = None
     if not excluir_nivelado and medicion:
-        filtro_audio, ganancia = _filtro_ganancia_fija(medicion)
+        filtro_audio, ganancia = _compensar_limitador(ruta_entrada, medicion, recorte_fin_seg)
         logger.info(
             "transcodificar_a_mp3_320: volumen medido %.1f LUFS (pico %.1f dBTP) → ganancia fija %+.2f dB",
             medicion["input_i"], medicion["input_tp"], ganancia,

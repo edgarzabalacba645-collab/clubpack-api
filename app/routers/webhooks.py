@@ -5,10 +5,15 @@ un header propio — nunca con la service_role key de Supabase.
 """
 
 import logging
+import shutil
+import tempfile
+import threading
+import time
+from pathlib import Path
 
 from fastapi import APIRouter, Header, HTTPException, Request
 
-from .. import deps, push, telegram
+from .. import audio, deps, push, storage, telegram
 from ..config import settings
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
@@ -123,3 +128,98 @@ async def mencion_chat(
             enviados += 1
 
     return {"ok": True, "enviados": enviados}
+
+
+# --- Nivelado automático (sql/026_nivelado_automatico.sql) ---------------
+#
+# Un solo hilo a la vez nivela de a un tema, igual que Admin > Nivelado
+# pero sin nadie mirando. La ventana (hasta cuándo puede correr) y la
+# lista de pendientes las decide la base: este proceso solo pregunta
+# "¿cuál sigue?" y avisa cómo le fue.
+
+_nivelado_auto_lock = threading.Lock()
+
+
+def _nivelar_un_archivo(storage_path: str) -> tuple[bool, str | None]:
+    """Mismo trabajo que /tracks/{id}/nivelar-volumen, sin tocar la base."""
+    tmp_dir = Path(tempfile.mkdtemp(prefix="clubpack_auto_"))
+    try:
+        ruta_original = tmp_dir / "original.mp3"
+        ruta_nivelada = tmp_dir / "nivelado.mp3"
+        try:
+            storage.descargar_a_archivo(storage_path, ruta_original)
+        except Exception as e:
+            return False, f"No se pudo bajar el audio de R2: {e}"
+        try:
+            ruta_final, aviso, nivelado = audio.transcodificar_a_mp3_320(ruta_original, ruta_nivelada, info={})
+        except RuntimeError as e:
+            return False, f"No se pudo nivelar el volumen: {e}"
+        if not nivelado:
+            return False, aviso or "No se pudo medir el volumen (¿silencioso o corrupto?)"
+        try:
+            storage.subir_archivo_desde_ruta_reemplazando(ruta_final, storage_path)
+        except Exception as e:
+            return False, f"No se pudo volver a subir el audio nivelado a R2: {e}"
+        return True, None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        audio.liberar_memoria_al_sistema()
+
+
+def _bucle_nivelado_auto(secreto: str) -> None:
+    try:
+        cliente = deps.cliente_para_webhook()
+        while True:
+            resp = cliente.rpc(
+                "nivelado_auto_siguiente", {"p_secret": secreto, "p_objetivo": audio.LOUDNORM_I}
+            ).execute()
+            filas = resp.data or []
+            if not filas:
+                logger.info("Nivelado automático: no quedan pendientes o terminó la ventana")
+                return
+            track = filas[0]
+            try:
+                ok, motivo = _nivelar_un_archivo(track["storage_path"])
+            except Exception as e:  # nunca cortar el bucle por un tema
+                logger.exception("Nivelado automático: error inesperado")
+                ok, motivo = False, f"Error inesperado: {e}"
+            cliente.rpc(
+                "nivelado_auto_resultado",
+                {
+                    "p_secret": secreto,
+                    "p_track_id": track["id"],
+                    "p_ok": ok,
+                    "p_objetivo": audio.LOUDNORM_I,
+                    "p_motivo": motivo,
+                },
+            ).execute()
+            logger.info("Nivelado automático: %s %s", track["id"], "ok" if ok else motivo)
+            time.sleep(2)  # que ffmpeg suelte todo antes del próximo
+    except Exception:
+        logger.exception("Nivelado automático: se cortó el bucle")
+    finally:
+        _nivelado_auto_lock.release()
+
+
+@router.post("/nivelar-siguiente")
+def nivelar_siguiente(x_webhook_secret: str | None = Header(default=None)):
+    """
+    Lo llama cada minuto el job de pg_cron 'nivelado_automatico' (ver
+    sql/026_nivelado_automatico.sql). Si no hay un nivelado automático
+    corriendo, arranca uno en segundo plano y responde al instante.
+    """
+    if not x_webhook_secret:
+        raise HTTPException(status_code=401, detail="Secreto inválido")
+    if not _nivelado_auto_lock.acquire(blocking=False):
+        return {"estado": "ya_corriendo"}
+    try:
+        # Valida el secreto (la función lo rechaza si no coincide) antes de
+        # arrancar el hilo.
+        deps.cliente_para_webhook().rpc(
+            "nivelado_auto_siguiente", {"p_secret": x_webhook_secret, "p_objetivo": audio.LOUDNORM_I}
+        ).execute()
+    except Exception:
+        _nivelado_auto_lock.release()
+        raise HTTPException(status_code=401, detail="Secreto inválido")
+    threading.Thread(target=_bucle_nivelado_auto, args=(x_webhook_secret,), daemon=True).start()
+    return {"estado": "arrancado"}

@@ -118,7 +118,26 @@ class Drive:
                     f.write(pedazo)
         return total
 
+    def leer_texto(self, file_id: str) -> str:
+        resp = self._http.get(
+            f"{API}/files/{file_id}", headers=self._h(), params={"alt": "media", "supportsAllDrives": "true"},
+        )
+        self._check(resp, "leer el archivo de texto")
+        return resp.content.decode("utf-8", errors="replace")
+
     # --- escritura ---
+    def escribir_texto(self, file_id: str, texto: str):
+        """Reemplaza el contenido de un archivo de texto que ya existe (la
+        cuenta de servicio no tiene espacio propio en Drive: no puede crear
+        archivos, sí editar los de Edgar que le compartió)."""
+        resp = self._http.patch(
+            f"https://www.googleapis.com/upload/drive/v3/files/{file_id}",
+            headers={**self._h(), "Content-Type": "text/plain; charset=utf-8"},
+            params={"uploadType": "media", "supportsAllDrives": "true", "fields": "id"},
+            content=texto.encode("utf-8"),
+        )
+        self._check(resp, "escribir el archivo de texto")
+
     def crear_carpeta(self, nombre: str, padre_id: str) -> str:
         resp = self._http.post(
             f"{API}/files", headers=self._h(), params={"supportsAllDrives": "true", "fields": "id"},

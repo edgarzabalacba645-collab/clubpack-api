@@ -38,6 +38,12 @@ logger = logging.getLogger("clubpack.drive_subida")
 CARPETA_SUBIDOS = "PLAYLIST - Subidos"
 CARPETA_DUPLICADOS = "PLAYLIST - Duplicados"
 CARPETA_REVISAR = "PLAYLIST - Por revisar"
+# Lista de texto de lo publicado (pedido de Edgar 20/12/2026, para no
+# depender de los MP3 en Drive). La crea Edgar (o Claude con su cuenta):
+# la cuenta de servicio no tiene espacio propio y no puede crear archivos.
+# Tampoco puede mandar a la papelera archivos de Edgar (Google solo deja al
+# dueño), por eso el MP3 publicado se sigue moviendo a "PLAYLIST - Subidos".
+LISTA_SUBIDOS = "PLAYLIST - Temas subidos.txt"
 _ESPECIALES = {claves.clave_genero(n): n for n in (CARPETA_SUBIDOS, CARPETA_DUPLICADOS, CARPETA_REVISAR)}
 
 # Mismo criterio que el nivelado automático: más de 20 min no entra.
@@ -102,6 +108,19 @@ class Revision:
         error_mover = self._mover(archivo, desde, destino, motivo)
         self._registrar(archivo, genero, resultado, motivo + (error_mover or ""))
 
+    def _anotar_en_lista(self, linea: str) -> None:
+        """Agrega una línea a "PLAYLIST - Temas subidos.txt" (si existe). Nunca
+        corta la publicación: si falla, queda en el log del servidor."""
+        if not getattr(self, "lista_id", None):
+            return
+        try:
+            actual = self.drive.leer_texto(self.lista_id)
+            if actual and not actual.endswith("\n"):
+                actual += "\n"
+            self.drive.escribir_texto(self.lista_id, actual + linea + "\n")
+        except Exception:
+            logger.exception("Drive: no se pudo anotar en la lista de subidos")
+
     # ------------------------------------------------------------------
     def correr(self) -> None:
         datos = self._rpc("drive_subida_iniciar", {})
@@ -138,6 +157,11 @@ class Revision:
         for nombre in (CARPETA_SUBIDOS, CARPETA_DUPLICADOS, CARPETA_REVISAR):
             if nombre not in self.carpetas:
                 self.carpetas[nombre] = self.drive.crear_carpeta(nombre, raiz_id)
+        self.lista_id = next(
+            (a["id"] for a in contenido
+             if a["mimeType"] != CARPETA_MIME and claves.clave_genero(a["name"]) == claves.clave_genero(LISTA_SUBIDOS)),
+            None,
+        )
 
         catalogo = self._rpc("drive_subida_catalogo", {}) or []
         por_clave = {claves.clave(t["titulo"], t["artista_original"], t["remixer"]): t for t in catalogo}
@@ -150,7 +174,7 @@ class Revision:
 
         # Archivos sueltos en la carpeta principal: no tienen género.
         for archivo in contenido:
-            if archivo["mimeType"] != CARPETA_MIME:
+            if archivo["mimeType"] != CARPETA_MIME and archivo["id"] != self.lista_id:
                 self._apartar(archivo, raiz_id, None, "revisar",
                               "Está suelto en la carpeta principal: ponelo dentro de la carpeta de su género.")
 
@@ -292,7 +316,9 @@ class Revision:
                 logger.exception("Drive: no se pudo guardar la portada de %s", track_id)
 
             motivo = f"Publicado como {_describir(datos_tema)} en {nombre_genero}."
+            self._anotar_en_lista(f"{_ahora_ar()} | {nombre_genero} | {_describir(datos_tema)} | archivo: {archivo['name']}")
             error_mover = self._mover(archivo, carpeta_id, self.carpetas[CARPETA_SUBIDOS], motivo)
             self._registrar(archivo, nombre_genero, "subido", motivo + (error_mover or ""), track_id)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+

@@ -108,6 +108,15 @@ class Revision:
         error_mover = self._mover(archivo, desde, destino, motivo)
         self._registrar(archivo, genero, resultado, motivo + (error_mover or ""))
 
+    def _progreso(self, detectados=None, a_subir=None, procesados=None) -> None:
+        """Avance de la tanda para Admin > Subida Drive (sql/028). Nunca corta nada."""
+        try:
+            self._rpc("drive_subida_progreso", {
+                "p_detectados": detectados, "p_a_subir": a_subir, "p_procesados": procesados,
+            })
+        except Exception:
+            logger.exception("Drive: no se pudo guardar el avance de la tanda")
+
     def _anotar_en_lista(self, linea: str) -> None:
         """Agrega una línea a "PLAYLIST - Temas subidos.txt" (si existe). Nunca
         corta la publicación: si falla, queda en el log del servidor."""
@@ -171,10 +180,12 @@ class Revision:
         max_bytes = settings.MAX_UPLOAD_MB * 1024 * 1024
 
         cola: list[tuple[dict, str, dict, dict]] = []
+        detectados = 0
 
         # Archivos sueltos en la carpeta principal: no tienen género.
         for archivo in contenido:
             if archivo["mimeType"] != CARPETA_MIME and archivo["id"] != self.lista_id:
+                detectados += 1
                 self._apartar(archivo, raiz_id, None, "revisar",
                               "Está suelto en la carpeta principal: ponelo dentro de la carpeta de su género.")
 
@@ -183,6 +194,7 @@ class Revision:
                 continue
             genero = generos.get(claves.clave_genero(carpeta["name"]))
             archivos = [a for a in self.drive.listar(carpeta["id"]) if a["mimeType"] != CARPETA_MIME]
+            detectados += len(archivos)
             for archivo in archivos:
                 nombre = archivo["name"]
                 if genero is None:
@@ -222,6 +234,8 @@ class Revision:
                     en_tanda_md5[md5] = archivo
                 cola.append((archivo, carpeta["id"], genero, datos_tema))
 
+        self._progreso(detectados=detectados, a_subir=len(cola), procesados=0)
+
         for i, (archivo, carpeta_id, genero, datos_tema) in enumerate(cola):
             if time.monotonic() - self.inicio > TIEMPO_MAX_TANDA_SEG:
                 self.quedan = len(cola) - i
@@ -234,6 +248,7 @@ class Revision:
                                 f"Error inesperado, se reintenta en la próxima revisión: {e}")
             finally:
                 audio.liberar_memoria_al_sistema()
+                self._progreso(procesados=i + 1)
             time.sleep(2)
 
     def _subir_uno(self, archivo: dict, carpeta_id: str, genero: dict, datos_tema: dict) -> None:

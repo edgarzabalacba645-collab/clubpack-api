@@ -210,6 +210,8 @@ def nivelar_siguiente(x_webhook_secret: str | None = Header(default=None)):
     """
     if not x_webhook_secret:
         raise HTTPException(status_code=401, detail="Secreto inválido")
+    if _drive_lock.locked():
+        return {"estado": "esperando_drive"}
     if not _nivelado_auto_lock.acquire(blocking=False):
         return {"estado": "ya_corriendo"}
     try:
@@ -222,4 +224,44 @@ def nivelar_siguiente(x_webhook_secret: str | None = Header(default=None)):
         _nivelado_auto_lock.release()
         raise HTTPException(status_code=401, detail="Secreto inválido")
     threading.Thread(target=_bucle_nivelado_auto, args=(x_webhook_secret,), daemon=True).start()
+    return {"estado": "arrancado"}
+
+
+# --- Subida automática desde Google Drive (sql/027_subida_drive.sql) -------
+#
+# El job de pg_cron 'drive_subida' llama acá como mucho una vez por hora (o
+# cuando Edgar toca "Revisar ahora" en Admin). Una sola revisión a la vez, y
+# nunca mientras corre el nivelado automático: los dos usan ffmpeg y la
+# memoria del plan gratis de Render no da para ambos juntos.
+
+_drive_lock = threading.Lock()
+
+
+def _bucle_drive(secreto: str) -> None:
+    from .. import drive_subida
+
+    try:
+        drive_subida.Revision(secreto).correr()
+    except Exception:
+        logger.exception("Subida desde Drive: se cortó la revisión")
+    finally:
+        _drive_lock.release()
+
+
+@router.post("/drive-revisar")
+def drive_revisar(x_webhook_secret: str | None = Header(default=None)):
+    if not x_webhook_secret:
+        raise HTTPException(status_code=401, detail="Secreto inválido")
+    if _nivelado_auto_lock.locked():
+        return {"estado": "esperando_nivelado"}
+    if not _drive_lock.acquire(blocking=False):
+        return {"estado": "ya_corriendo"}
+    try:
+        ok = deps.cliente_para_webhook().rpc("drive_subida_verificar", {"p_secret": x_webhook_secret}).execute().data
+    except Exception:
+        ok = False
+    if ok is not True:
+        _drive_lock.release()
+        raise HTTPException(status_code=401, detail="Secreto inválido")
+    threading.Thread(target=_bucle_drive, args=(x_webhook_secret,), daemon=True).start()
     return {"estado": "arrancado"}

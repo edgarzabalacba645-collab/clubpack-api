@@ -1,0 +1,298 @@
+"""
+Subida automática desde Google Drive (20/12/2026, pedido de Edgar).
+
+Una revisión:
+  1. Pide a la base la config, la credencial de la cuenta de servicio, los
+     géneros y el catálogo activo (sql/027_subida_drive.sql).
+  2. Lista la carpeta de Drive: cada subcarpeta es un género. Antes de bajar
+     NADA decide qué pasa con cada archivo:
+       - nombre fuera de formato, género inexistente, no es audio o es
+         demasiado grande -> "Por revisar"
+       - mismo Remixer + Artista + Tema + Versión (app/claves.py) o mismo
+         archivo (md5 de Drive) que algo del catálogo -> "Duplicados"
+  3. Lo que pasa se procesa de a UNO (memoria del plan gratis de Render):
+     baja, descarta si dura más de 20 min, nivela a -12 LUFS con la misma
+     cadena que el nivelado (audio.transcodificar_a_mp3_320), analiza
+     BPM/tonalidad, sube a R2, publica y mueve el archivo a "Subidos".
+  4. Si se pasa del tiempo de la tanda, lo que queda sigue en la próxima.
+
+Cada movimiento queda en drive_subida_log (Admin > Subida desde Drive) y el
+motivo también se escribe en la descripción del archivo en Drive.
+"""
+
+import logging
+import shutil
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from . import audio, claves, deps, storage
+from .config import settings
+from .drive import CARPETA_MIME, Drive
+
+logger = logging.getLogger("clubpack.drive_subida")
+
+# Todas las carpetas llevan "PLAYLIST - " adelante, para que Edgar las
+# reconozca en su Drive. Al leer, el prefijo es opcional (ver claves.clave_genero).
+CARPETA_SUBIDOS = "PLAYLIST - Subidos"
+CARPETA_DUPLICADOS = "PLAYLIST - Duplicados"
+CARPETA_REVISAR = "PLAYLIST - Por revisar"
+_ESPECIALES = {claves.clave_genero(n): n for n in (CARPETA_SUBIDOS, CARPETA_DUPLICADOS, CARPETA_REVISAR)}
+
+# Mismo criterio que el nivelado automático: más de 20 min no entra.
+DURACION_MAX_SEG = 20 * 60
+# Una revisión no debería pasar mucho de 1 hora: lo que no entra queda
+# para la siguiente.
+TIEMPO_MAX_TANDA_SEG = 50 * 60
+EXTENSIONES_AUDIO = {"mp3", "wav", "flac", "aif", "aiff", "m4a", "aac", "ogg", "opus", "wma"}
+FORMATO = "Remixer - Artista Original - Tema - Versión"
+
+_AR = timezone(timedelta(hours=-3))
+
+
+def _ahora_ar() -> str:
+    return datetime.now(_AR).strftime("%d/%m/%Y %H:%M")
+
+
+def _extension(nombre: str) -> str:
+    return nombre.rsplit(".", 1)[-1].lower() if "." in nombre else ""
+
+
+def _describir(t: dict) -> str:
+    partes = [t.get("titulo") or "?"]
+    if t.get("artista_original"):
+        partes.append(t["artista_original"])
+    if t.get("remixer"):
+        partes.append(f"remix {t['remixer']}")
+    return " · ".join(partes)
+
+
+class Revision:
+    def __init__(self, secreto: str):
+        self.secreto = secreto
+        self.cliente = deps.cliente_para_webhook()
+        self.inicio = time.monotonic()
+        self.cuenta = {"subido": 0, "duplicado": 0, "revisar": 0, "error": 0}
+        self.quedan = 0
+
+    def _rpc(self, fn: str, params: dict):
+        return self.cliente.rpc(fn, {"p_secret": self.secreto, **params}).execute().data
+
+    def _registrar(self, archivo: dict, genero: str | None, resultado: str, motivo: str | None, track_id=None):
+        self.cuenta[resultado] += 1
+        try:
+            self._rpc("drive_subida_registrar", {
+                "p_archivo": archivo.get("name"), "p_drive_id": archivo.get("id"), "p_genero": genero,
+                "p_resultado": resultado, "p_motivo": motivo, "p_track_id": track_id,
+            })
+        except Exception:
+            logger.exception("Drive: no se pudo registrar %s", archivo.get("name"))
+
+    def _mover(self, archivo: dict, desde: str, hacia: str, motivo: str) -> str | None:
+        try:
+            self.drive.mover(archivo["id"], desde, hacia, f"PLAYLIST {_ahora_ar()}: {motivo}")
+            return None
+        except Exception as e:
+            logger.exception("Drive: no se pudo mover %s", archivo.get("name"))
+            return f" (No pude moverlo en Drive: {e})"
+
+    def _apartar(self, archivo: dict, desde: str, genero: str | None, resultado: str, motivo: str):
+        destino = self.carpetas[CARPETA_DUPLICADOS if resultado == "duplicado" else CARPETA_REVISAR]
+        error_mover = self._mover(archivo, desde, destino, motivo)
+        self._registrar(archivo, genero, resultado, motivo + (error_mover or ""))
+
+    # ------------------------------------------------------------------
+    def correr(self) -> None:
+        datos = self._rpc("drive_subida_iniciar", {})
+        if not datos or not datos.get("activo"):
+            logger.info("Drive: subida automática apagada o sin configurar")
+            return
+        self.drive = Drive(datos["credencial"])
+        try:
+            self._revisar(datos)
+        finally:
+            self.drive.cerrar()
+            resumen = (
+                f"{_ahora_ar()}: {self.cuenta['subido']} subidos, {self.cuenta['duplicado']} duplicados, "
+                f"{self.cuenta['revisar']} a revisar, {self.cuenta['error']} con error"
+                + (f", {self.quedan} quedan para la próxima revisión" if self.quedan else "")
+            )
+            try:
+                self._rpc("drive_subida_terminar", {"p_resumen": resumen, "p_cuenta": self.drive.email})
+            except Exception:
+                logger.exception("Drive: no se pudo guardar el resumen")
+            logger.info("Drive: %s", resumen)
+
+    def _revisar(self, datos: dict) -> None:
+        raiz_id = datos["carpeta_id"]
+        generos = {claves.clave_genero(g["nombre"]): g for g in datos.get("generos") or []}
+
+        contenido = self.drive.listar(raiz_id)
+        carpetas_raiz = [c for c in contenido if c["mimeType"] == CARPETA_MIME]
+        self.carpetas: dict[str, str] = {}
+        for c in carpetas_raiz:
+            nombre_especial = _ESPECIALES.get(claves.clave_genero(c["name"]))
+            if nombre_especial and nombre_especial not in self.carpetas:
+                self.carpetas[nombre_especial] = c["id"]
+        for nombre in (CARPETA_SUBIDOS, CARPETA_DUPLICADOS, CARPETA_REVISAR):
+            if nombre not in self.carpetas:
+                self.carpetas[nombre] = self.drive.crear_carpeta(nombre, raiz_id)
+
+        catalogo = self._rpc("drive_subida_catalogo", {}) or []
+        por_clave = {claves.clave(t["titulo"], t["artista_original"], t["remixer"]): t for t in catalogo}
+        por_md5 = {t["archivo_md5"]: t for t in catalogo if t.get("archivo_md5")}
+        en_tanda_clave: dict[str, dict] = {}
+        en_tanda_md5: dict[str, dict] = {}
+        max_bytes = settings.MAX_UPLOAD_MB * 1024 * 1024
+
+        cola: list[tuple[dict, str, dict, dict]] = []
+
+        # Archivos sueltos en la carpeta principal: no tienen género.
+        for archivo in contenido:
+            if archivo["mimeType"] != CARPETA_MIME:
+                self._apartar(archivo, raiz_id, None, "revisar",
+                              "Está suelto en la carpeta principal: ponelo dentro de la carpeta de su género.")
+
+        for carpeta in carpetas_raiz:
+            if _ESPECIALES.get(claves.clave_genero(carpeta["name"])):
+                continue
+            genero = generos.get(claves.clave_genero(carpeta["name"]))
+            archivos = [a for a in self.drive.listar(carpeta["id"]) if a["mimeType"] != CARPETA_MIME]
+            for archivo in archivos:
+                nombre = archivo["name"]
+                if genero is None:
+                    self._apartar(archivo, carpeta["id"], carpeta["name"], "revisar",
+                                  f'La carpeta "{carpeta["name"]}" no coincide con ningún género de PLAYLIST.')
+                    continue
+                if _extension(nombre) not in EXTENSIONES_AUDIO:
+                    self._apartar(archivo, carpeta["id"], genero["nombre"], "revisar", "No es un archivo de audio.")
+                    continue
+                if int(archivo.get("size") or 0) > max_bytes:
+                    self._apartar(archivo, carpeta["id"], genero["nombre"], "revisar",
+                                  f"Pesa más de {settings.MAX_UPLOAD_MB} MB.")
+                    continue
+                datos_tema = claves.leer_nombre_archivo(nombre)
+                if datos_tema is None:
+                    self._apartar(archivo, carpeta["id"], genero["nombre"], "revisar",
+                                  f'El nombre no sigue el formato "{FORMATO}".')
+                    continue
+                k = claves.clave(datos_tema["titulo"], datos_tema["artista_original"], datos_tema["remixer"])
+                md5 = archivo.get("md5Checksum")
+                repetido = por_clave.get(k)
+                if repetido:
+                    self._apartar(archivo, carpeta["id"], genero["nombre"], "duplicado",
+                                  f"Ya está en PLAYLIST: {_describir(repetido)}.")
+                    continue
+                if md5 and md5 in por_md5:
+                    self._apartar(archivo, carpeta["id"], genero["nombre"], "duplicado",
+                                  f"Es el mismo archivo que ya está en PLAYLIST como: {_describir(por_md5[md5])}.")
+                    continue
+                otro = en_tanda_clave.get(k) or (en_tanda_md5.get(md5) if md5 else None)
+                if otro:
+                    self._apartar(archivo, carpeta["id"], genero["nombre"], "duplicado",
+                                  f'Repetido con "{otro["name"]}", que está en esta misma tanda.')
+                    continue
+                en_tanda_clave[k] = archivo
+                if md5:
+                    en_tanda_md5[md5] = archivo
+                cola.append((archivo, carpeta["id"], genero, datos_tema))
+
+        for i, (archivo, carpeta_id, genero, datos_tema) in enumerate(cola):
+            if time.monotonic() - self.inicio > TIEMPO_MAX_TANDA_SEG:
+                self.quedan = len(cola) - i
+                break
+            try:
+                self._subir_uno(archivo, carpeta_id, genero, datos_tema)
+            except Exception as e:  # nunca cortar la tanda por un tema
+                logger.exception("Drive: error inesperado con %s", archivo.get("name"))
+                self._registrar(archivo, genero["nombre"], "error",
+                                f"Error inesperado, se reintenta en la próxima revisión: {e}")
+            finally:
+                audio.liberar_memoria_al_sistema()
+            time.sleep(2)
+
+    def _subir_uno(self, archivo: dict, carpeta_id: str, genero: dict, datos_tema: dict) -> None:
+        nombre_genero = genero["nombre"]
+        tmp_dir = Path(tempfile.mkdtemp(prefix="clubpack_drive_"))
+        storage_path = None
+        try:
+            ruta_original = tmp_dir / f"original.{_extension(archivo['name'])}"
+            try:
+                self.drive.descargar(archivo["id"], ruta_original, settings.MAX_UPLOAD_MB * 1024 * 1024)
+            except Exception as e:
+                self._registrar(archivo, nombre_genero, "error",
+                                f"No se pudo bajar de Drive, se reintenta en la próxima revisión: {e}")
+                return
+
+            duracion = audio.obtener_duracion_seg(ruta_original)
+            if duracion is None:
+                self._apartar(archivo, carpeta_id, nombre_genero, "revisar", "No se pudo leer el audio.")
+                return
+            if duracion > DURACION_MAX_SEG:
+                self._apartar(archivo, carpeta_id, nombre_genero, "revisar",
+                              f"Dura más de {DURACION_MAX_SEG // 60} minutos ({duracion // 60} min).")
+                return
+
+            try:
+                ruta_mp3, _aviso, nivelado = audio.transcodificar_a_mp3_320(ruta_original, tmp_dir / "convertido.mp3")
+            except RuntimeError as e:
+                self._apartar(archivo, carpeta_id, nombre_genero, "revisar", f"No se pudo convertir el audio: {e}")
+                return
+            if ruta_mp3 != ruta_original:
+                ruta_original.unlink(missing_ok=True)
+            if not nivelado:
+                self._apartar(archivo, carpeta_id, nombre_genero, "revisar",
+                              "No se pudo nivelar el volumen (¿silencioso o dañado?).")
+                return
+
+            analisis = audio.analizar_track(ruta_mp3)
+            peaks = audio.calcular_peaks(ruta_mp3)
+
+            try:
+                storage_path = storage.subir_archivo_desde_ruta(ruta_mp3, "tema.mp3")
+            except Exception as e:
+                self._registrar(archivo, nombre_genero, "error",
+                                f"No se pudo subir a R2, se reintenta en la próxima revisión: {e}")
+                return
+
+            fila = {
+                "titulo": datos_tema["titulo"],
+                "artista_original": datos_tema["artista_original"],
+                "remixer": datos_tema["remixer"],
+                "genero_id": genero["id"],
+                "bpm": analisis["bpm_detectado"],
+                "key_armonica": analisis["key_detectada"],
+                "storage_path": storage_path,
+                "duracion_seg": analisis["duracion_seg"] or duracion,
+                "tamano_mb": round(ruta_mp3.stat().st_size / (1024 * 1024), 2),
+                "audio_fingerprint": analisis["fingerprint"],
+                "peaks": peaks,
+                "loudness_lufs": audio.LOUDNORM_I,
+                "archivo_md5": archivo.get("md5Checksum"),
+            }
+            try:
+                track_id = self._rpc("drive_subida_insertar_track", {"p_fila": fila})
+            except Exception as e:
+                storage.borrar_archivo(storage_path)
+                self._registrar(archivo, nombre_genero, "error",
+                                f"No se pudo publicar, se reintenta en la próxima revisión: {e}")
+                return
+
+            # Portada: igual que la subida clásica por defecto, se mantiene la
+            # que trae el archivo (si trae una).
+            try:
+                caratula = audio.extraer_caratula(ruta_mp3)
+                if caratula:
+                    imagen, ext = caratula
+                    key_portada = f"portadas/{track_id}.{ext}"
+                    storage.subir_bytes(imagen, key_portada)
+                    self._rpc("drive_subida_portada", {"p_track_id": track_id, "p_key": key_portada})
+            except Exception:
+                logger.exception("Drive: no se pudo guardar la portada de %s", track_id)
+
+            motivo = f"Publicado como {_describir(datos_tema)} en {nombre_genero}."
+            error_mover = self._mover(archivo, carpeta_id, self.carpetas[CARPETA_SUBIDOS], motivo)
+            self._registrar(archivo, nombre_genero, "subido", motivo + (error_mover or ""), track_id)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)

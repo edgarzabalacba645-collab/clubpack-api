@@ -74,6 +74,7 @@ class ArchivoEnEspera:
     usuario_id: str
     fingerprint: str | None = None
     nivelado: bool = False
+    md5: str | None = None
 
 
 def _purgar_vencidos() -> None:
@@ -104,6 +105,7 @@ def guardar(
     usuario_id: str,
     fingerprint: str | None = None,
     nivelado: bool = False,
+    md5: str | None = None,
 ) -> str:
     """
     Sube el MP3 ya transcodificado a R2 (staging/{staging_id}.mp3), con
@@ -127,6 +129,7 @@ def guardar(
         "nombre_original": quote(nombre_original, safe=""),
         "fingerprint": quote(fingerprint, safe="") if fingerprint else "",
         "nivelado": "1" if nivelado else "0",
+        "md5": md5 or "",
     }
     storage.subir_archivo_desde_ruta_con_metadata(ruta_mp3_origen, _key(staging_id), metadata)
     return staging_id
@@ -172,4 +175,5 @@ def retirar(staging_id: str, usuario_id: str, tmp_dir: Path) -> ArchivoEnEspera 
         usuario_id=usuario_dueño,
         fingerprint=unquote(fingerprint_crudo) if fingerprint_crudo else None,
         nivelado=metadata.get("nivelado") == "1",
+        md5=metadata.get("md5") or None,
     )

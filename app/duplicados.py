@@ -61,6 +61,20 @@ _MAX_ALIGN_OFFSET = 120
 _MAX_BIT_ERROR = 2
 
 
+def _todas_las_filas(consulta_base, tam: int = 1000) -> list[dict]:
+    """La API de Supabase corta cada consulta en 1000 filas y el catálogo ya
+    tiene más: se pide de a páginas. `consulta_base` es una función que arma
+    la consulta (sin .range ni .execute)."""
+    filas: list[dict] = []
+    desde = 0
+    while True:
+        pagina = consulta_base().order("id").range(desde, desde + tam - 1).execute().data or []
+        filas += pagina
+        if len(pagina) < tam:
+            return filas
+        desde += tam
+
+
 def _texto_comparable(titulo: str, remixer: str | None) -> str:
     return f"{titulo} {remixer or ''}".strip().lower()
 
@@ -181,7 +195,7 @@ def chequear_antes_de_subir(client: Client, titulo: str, remixer: str, limite: i
     los candidatos más parecidos (para avisar antes de confirmar la subida).
     No toca la base de datos.
     """
-    existentes = (
+    existentes = _todas_las_filas(lambda: (
         client.table("tracks")
         # artista_original y generos(nombre): a pedido de Edgar, para que
         # el candidato de duplicado muestre Artista y Género además de
@@ -193,10 +207,7 @@ def chequear_antes_de_subir(client: Client, titulo: str, remixer: str, limite: i
         # duración además de Artista/Remixer/Género.
         .select("id, titulo, remixer, artista_original, generos(nombre), duracion_seg")
         .eq("estado", "activo")
-        .execute()
-        .data
-        or []
-    )
+    ))
     if not existentes:
         return []
 
@@ -477,3 +488,42 @@ def listar_duplicados_pendientes(client: Client) -> list[dict]:
 def marcar_duplicado(client: Client, dup_id: str, nuevo_estado: str):
     """nuevo_estado: 'descartado' (no es duplicado) o 'resuelto' (ya se borró uno)."""
     client.table("duplicados_detectados").update({"estado": nuevo_estado}).eq("id", dup_id).execute()
+
+
+def buscar_repetidos(
+    client: Client, titulo: str, artista_original: str | None, remixer: str | None, md5: str | None = None
+) -> list[dict]:
+    """
+    Duplicados SEGUROS (20/12/2026): mismo Remixer + Artista + Tema + Versión
+    (ver app/claves.py) o mismo archivo (md5). A diferencia de
+    chequear_antes_de_subir (parecido por texto), acá no hay porcentaje: o es
+    el mismo tema y versión, o no.
+    """
+    from . import claves
+
+    existentes = _todas_las_filas(lambda: (
+        client.table("tracks")
+        .select("id, titulo, remixer, artista_original, generos(nombre), duracion_seg, archivo_md5")
+        .eq("estado", "activo")
+    ))
+    objetivo = claves.clave(titulo, artista_original, remixer)
+    salida = []
+    for t in existentes:
+        motivo = None
+        if titulo and claves.clave(t["titulo"], t.get("artista_original"), t.get("remixer")) == objetivo:
+            motivo = "repetido"
+        elif md5 and t.get("archivo_md5") == md5:
+            motivo = "mismo_archivo"
+        if motivo:
+            generos_embebido = t.get("generos") or {}
+            salida.append({
+                "id": t["id"],
+                "titulo": t["titulo"],
+                "remixer": t.get("remixer"),
+                "artista_original": t.get("artista_original"),
+                "genero": generos_embebido.get("nombre"),
+                "duracion_seg": t.get("duracion_seg"),
+                "similitud": 100.0,
+                "motivo": motivo,
+            })
+    return salida

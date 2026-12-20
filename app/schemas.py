@@ -17,6 +17,9 @@ class DuplicadoCandidato(BaseModel):
     # confirmar si es el mismo tema real (ver duplicados.py).
     duracion_seg: int | None = None
     similitud: float
+    # "repetido" = mismo Remixer + Artista + Tema + Versión (app/claves.py);
+    # "mismo_archivo" = mismo md5 del archivo subido. None = solo parecido.
+    motivo: str | None = None
 
 
 class AnalisisTrackResponse(BaseModel):
@@ -205,3 +208,13 @@ class NivelarVolumenResponse(TrackOut):
     # Qué corrigió la ecualización automática (ver audio.EQ_*), p. ej.
     # "graves −1,5 dB" o "sin cambios"; None si no se pudo medir.
     ecualizacion: str | None = None
+
+
+class ChequearRepetidoRequest(BaseModel):
+    titulo: str
+    artista_original: str | None = None
+    remixer: str | None = None
+
+
+class ChequearRepetidoResponse(BaseModel):
+    repetidos: list[DuplicadoCandidato]

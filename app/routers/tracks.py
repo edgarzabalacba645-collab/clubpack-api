@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import logging
 import shutil
 import tempfile
@@ -18,6 +19,8 @@ from ..deps import (
 from ..schemas import (
     AnalisisTrackResponse,
     ArchivoDescarga,
+    ChequearRepetidoRequest,
+    ChequearRepetidoResponse,
     ConfirmarSubidaRequest,
     DescargaMultipleResponse,
     DescargaUrlResponse,
@@ -65,6 +68,8 @@ def procesar_y_dejar_en_espera(
     titulo: str | None = None,
     remixer: str | None = None,
     recorte_fin_seg: float | None = None,
+    artista_original: str | None = None,
+    md5: str | None = None,
 ) -> AnalisisTrackResponse:
     """
     Parte común entre /tracks/analyze (archivo recién subido por el
@@ -128,8 +133,23 @@ def procesar_y_dejar_en_espera(
         dup_texto = duplicados.chequear_antes_de_subir(usuario.client, titulo, remixer) if titulo is not None else []
     except Exception:
         dup_texto = []
-    vistos = {d["id"] for d in dup_fingerprint}
-    duplicados_sospechosos = dup_fingerprint + [d for d in dup_texto if d["id"] not in vistos]
+    # Repetidos SEGUROS primero (mismo remixer + artista + tema + versión, o
+    # mismo archivo por md5 — ver duplicados.buscar_repetidos), después los
+    # parecidos por audio y por texto, sin repetir ids.
+    try:
+        repetidos = (
+            duplicados.buscar_repetidos(usuario.client, titulo, artista_original, remixer, md5)
+            if titulo is not None or md5
+            else []
+        )
+    except Exception:
+        repetidos = []
+    vistos = {d["id"] for d in repetidos}
+    duplicados_sospechosos = list(repetidos)
+    for d in dup_fingerprint + dup_texto:
+        if d["id"] not in vistos:
+            vistos.add(d["id"])
+            duplicados_sospechosos.append(d)
 
     # Solo lee tags ID3, no vuelve a transcodificar. Si el archivo trae
     # carátula embebida, se manda como preview en base64 — sin poder
@@ -155,7 +175,7 @@ def procesar_y_dejar_en_espera(
 
     tamano_mb = round(ruta_mp3.stat().st_size / (1024 * 1024), 2)
     staging_id = staging.guardar(
-        ruta_mp3, nombre_original, usuario.user_id, fingerprint=analisis["fingerprint"], nivelado=nivelado
+        ruta_mp3, nombre_original, usuario.user_id, fingerprint=analisis["fingerprint"], nivelado=nivelado, md5=md5
     )
 
     return AnalisisTrackResponse(
@@ -173,6 +193,20 @@ def procesar_y_dejar_en_espera(
     )
 
 
+@router.post("/chequear-repetido", response_model=ChequearRepetidoResponse)
+def chequear_repetido(
+    body: ChequearRepetidoRequest,
+    usuario: UsuarioAutenticado = Depends(requiere_puede_subir),
+):
+    """
+    Antes de mandar el archivo: ¿ya está este mismo tema y versión en
+    PLAYLIST? (mismo remixer + artista + tema + versión, ver app/claves.py).
+    Así no se sube ni se analiza un repetido.
+    """
+    repetidos = duplicados.buscar_repetidos(usuario.client, body.titulo, body.artista_original, body.remixer)
+    return ChequearRepetidoResponse(repetidos=[DuplicadoCandidato(**d) for d in repetidos])
+
+
 @router.post("/analyze", response_model=AnalisisTrackResponse)
 def analizar_track(
     file: UploadFile,
@@ -183,6 +217,9 @@ def analizar_track(
     # segundos sobre el archivo original. None (lo de siempre: no viene
     # este campo, o el usuario no tocó el recorte) = no se recorta nada.
     recorte_fin_seg: float | None = Form(None),
+    # Para el control de repetidos (mismo remixer + artista + tema +
+    # versión). Opcional: un frontend viejo no lo manda.
+    artista_original: str = Form(""),
     usuario: UsuarioAutenticado = Depends(requiere_puede_subir),
 ):
     """
@@ -208,6 +245,7 @@ def analizar_track(
     try:
         ruta_subida = tmp_dir / f"original.{extension}"
         total = 0
+        hash_md5 = hashlib.md5()
         with open(ruta_subida, "wb") as destino:
             while True:
                 pedazo = file.file.read(CHUNK_SIZE)
@@ -220,6 +258,7 @@ def analizar_track(
                         detail=f"El archivo supera el máximo permitido de {settings.MAX_UPLOAD_MB}MB.",
                     )
                 destino.write(pedazo)
+                hash_md5.update(pedazo)
 
         if total == 0:
             raise HTTPException(status_code=400, detail="El archivo llegó vacío.")
@@ -238,6 +277,8 @@ def analizar_track(
             titulo=titulo,
             remixer=remixer,
             recorte_fin_seg=recorte_fin_seg,
+            artista_original=artista_original or None,
+            md5=hash_md5.hexdigest(),
         )
     finally:
         # Todo lo que haya en tmp_dir — el original, el convertido — se
@@ -341,6 +382,10 @@ def confirmar_subida(
             # para que quede como candidato al backfill de admin en vez
             # de mentir que ya está nivelado.
             "loudness_lufs": audio.LOUDNORM_I if entrada.nivelado else None,
+            # md5 del archivo tal cual lo eligió el usuario (antes de
+            # convertir): sirve para reconocer el mismo archivo con otro
+            # nombre, también contra la subida automática desde Drive.
+            "archivo_md5": entrada.md5,
         }
 
         try:

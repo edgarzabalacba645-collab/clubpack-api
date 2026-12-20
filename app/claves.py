@@ -11,6 +11,7 @@ mayúsculas, sin signos ni espacios dobles, y feat./ft./featuring igualados.
 Nombre de archivo en Drive (sin la extensión), partes separadas por " - ":
   - 4 partes: Remixer - Artista - Tema - Versión
   - 3 partes: Artista - Tema - Versión   (sin remixer, ej. "En Vivo")
+  - 3 partes con la versión entre paréntesis al final: Remixer - Artista - Tema (Versión)
   - 2 partes: Artista - Tema             (la original)
 En cualquiera de los casos la versión también puede venir ya entre
 paréntesis dentro del tema ("Artista - Tema (En Vivo)"). Otro número de
@@ -64,6 +65,8 @@ def armar_titulo(tema: str, version: str | None) -> str:
 
 _EXTENSION = re.compile(r"\.[A-Za-z0-9]{2,5}$")
 _SEPARADOR = re.compile(r"\s+[-–—]\s+")
+# Tema que termina con la versión entre paréntesis: "Herederos (Remix)"
+_VERSION_FINAL = re.compile(r"^(.*\S)\s*\(([^()]+)\)\s*$")
 
 
 def leer_nombre_archivo(nombre: str) -> dict | None:
@@ -81,7 +84,12 @@ def leer_nombre_archivo(nombre: str) -> dict | None:
     if len(partes) == 4:
         remixer, artista, tema, version = partes
     elif len(partes) == 3:
-        artista, tema, version = partes
+        m = _VERSION_FINAL.match(partes[2])
+        if m:
+            # "Remixer - Artista - Tema (Versión)": la versión ya viene en el tema
+            remixer, artista, tema = partes
+        else:
+            artista, tema, version = partes
     elif len(partes) == 2:
         artista, tema = partes
     else:

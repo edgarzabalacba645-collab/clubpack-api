@@ -7,7 +7,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
 
-from .. import audio, duplicados, staging, storage, zip_utils
+from .. import aislado, audio, duplicados, staging, storage, zip_utils
 from ..config import settings
 from ..deps import (
     UsuarioAutenticado,
@@ -60,6 +60,27 @@ def _registrar_descarga(usuario: UsuarioAutenticado, track_id: str):
         logger.exception("No se pudo registrar la descarga del track %s", track_id)
 
 
+def _convertir_y_analizar(ruta_subida: Path, ruta_salida: Path, recorte_fin_seg: float | None):
+    """Corre en el proceso aparte (aislado.correr) para procesar_y_dejar_en_espera."""
+    ruta_mp3, aviso, nivelado = audio.transcodificar_a_mp3_320(
+        ruta_subida, ruta_salida, recorte_fin_seg=recorte_fin_seg
+    )
+    # Ya no hace falta el archivo crudo subido una vez transcodificado
+    # (si ffmpeg no estaba disponible, ruta_mp3 ES ruta_subida — no
+    # hay nada que borrar en ese caso).
+    if ruta_mp3 != ruta_subida:
+        ruta_subida.unlink(missing_ok=True)
+    return ruta_mp3, aviso, nivelado, audio.analizar_track(ruta_mp3)
+
+
+def _bpm_key_y_peaks(ruta_mp3: Path, bpm: float | None, key: str | None):
+    """Corre en el proceso aparte (aislado.correr) para confirmar_subida."""
+    duracion_seg = audio.obtener_duracion_seg(ruta_mp3)
+    bpm_final = bpm if bpm is not None else audio.detectar_bpm(ruta_mp3, duracion_seg=duracion_seg)
+    key_final = key if key is not None else audio.detectar_key(ruta_mp3, duracion_seg=duracion_seg)
+    return duracion_seg, bpm_final, key_final, audio.calcular_peaks(ruta_mp3)
+
+
 def procesar_y_dejar_en_espera(
     ruta_subida: Path,
     nombre_original: str,
@@ -98,21 +119,16 @@ def procesar_y_dejar_en_espera(
     tanto quién más puede haber quedado suelto en ese directorio.
     """
     advertencias: list[str] = []
+    # Convertir + analizar en un proceso aparte que se cierra al terminar
+    # (ver app/aislado.py): así la memoria del servidor vuelve a su base.
     try:
-        ruta_mp3, aviso, nivelado = audio.transcodificar_a_mp3_320(
-            ruta_subida, tmp_dir / "convertido.mp3", recorte_fin_seg=recorte_fin_seg
+        ruta_mp3, aviso, nivelado, analisis = aislado.correr(
+            _convertir_y_analizar, ruta_subida, tmp_dir / "convertido.mp3", recorte_fin_seg
         )
     except RuntimeError as e:
         raise HTTPException(status_code=422, detail=str(e))
     if aviso:
         advertencias.append(aviso)
-    # Ya no hace falta el archivo crudo subido una vez transcodificado
-    # (si ffmpeg no estaba disponible, ruta_mp3 ES ruta_subida — no
-    # hay nada que borrar en ese caso).
-    if ruta_mp3 != ruta_subida:
-        ruta_subida.unlink(missing_ok=True)
-
-    analisis = audio.analizar_track(ruta_mp3)
 
     # Fingerprint primero (es el mismo audio posta, no solo texto parecido)
     # y de ahí se completa con los parecidos por texto, sin repetir ids.
@@ -345,22 +361,18 @@ def confirmar_subida(
         # en esta misma request es memoria/CPU que no sobra en el plan
         # gratis de Render (justo donde parecía estar cayendo el proceso).
         fingerprint = entrada.fingerprint
-        duracion_seg = audio.obtener_duracion_seg(entrada.ruta_mp3)
-        bpm_final = (
-            body.bpm
-            if body.bpm is not None
-            else audio.detectar_bpm(entrada.ruta_mp3, duracion_seg=duracion_seg)
-        )
-        key_final = (
-            body.key_armonica
-            if body.key_armonica is not None
-            else audio.detectar_key(entrada.ruta_mp3, duracion_seg=duracion_seg)
-        )
-        # Ver audio.py::calcular_peaks — si falla (ffmpeg/numpy ausentes,
-        # archivo raro) no bloquea la subida: el track queda creado igual,
-        # solo que sin peaks (el player usa el camino viejo, más lento,
-        # para ESE tema puntual nada más).
-        peaks = audio.calcular_peaks(entrada.ruta_mp3)
+        # BPM/tonalidad (si faltan) y onda en un proceso aparte (ver
+        # app/aislado.py). Si calcular_peaks falla no bloquea la subida:
+        # el track queda creado igual, solo que sin peaks.
+        try:
+            duracion_seg, bpm_final, key_final, peaks = aislado.correr(
+                _bpm_key_y_peaks, entrada.ruta_mp3, body.bpm, body.key_armonica
+            )
+        except aislado.TrabajoAisladoFallo:
+            logger.exception("confirmar_subida: falló el proceso aparte, se calcula en el mismo proceso")
+            duracion_seg, bpm_final, key_final, peaks = _bpm_key_y_peaks(
+                entrada.ruta_mp3, body.bpm, body.key_armonica
+            )
 
         fila = {
             "titulo": body.titulo,

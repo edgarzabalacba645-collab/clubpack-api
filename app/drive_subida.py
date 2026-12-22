@@ -27,7 +27,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import audio, claves, deps, storage
+from . import aislado, audio, claves, deps, storage
 from .config import settings
 from .drive import CARPETA_MIME, Drive
 
@@ -306,31 +306,18 @@ class Revision:
             logger.info("Drive: bajado %s (%.1fMB) — en uso %sMB", archivo["name"],
                         ruta_original.stat().st_size / (1024 * 1024), _mb(audio.memoria_en_uso_mb()))
 
-            duracion = audio.obtener_duracion_seg(ruta_original)
-            if duracion is None:
-                self._apartar(archivo, carpeta_id, nombre_genero, "revisar", "No se pudo leer el audio.")
-                return
-            if duracion > DURACION_MAX_SEG:
-                self._apartar(archivo, carpeta_id, nombre_genero, "revisar",
-                              f"Dura más de {DURACION_MAX_SEG // 60} minutos ({duracion // 60} min).")
-                return
-
+            # Lo pesado (ffmpeg + librosa) va en un proceso aparte que se
+            # cierra al terminar: ver app/aislado.py.
             try:
-                ruta_mp3, _aviso, nivelado = audio.transcodificar_a_mp3_320(ruta_original, tmp_dir / "convertido.mp3")
-            except RuntimeError as e:
-                self._apartar(archivo, carpeta_id, nombre_genero, "revisar", f"No se pudo convertir el audio: {e}")
+                r = aislado.correr(_procesar_archivo, ruta_original, tmp_dir)
+            except aislado.TrabajoAisladoFallo as e:
+                self._registrar(archivo, nombre_genero, "error", f"{e} Se reintenta en la próxima revisión.")
                 return
-            if ruta_mp3 != ruta_original:
-                ruta_original.unlink(missing_ok=True)
-            if not nivelado:
-                self._apartar(archivo, carpeta_id, nombre_genero, "revisar",
-                              "No se pudo nivelar el volumen (¿silencioso o dañado?).")
+            if r.get("revisar"):
+                self._apartar(archivo, carpeta_id, nombre_genero, "revisar", r["revisar"])
                 return
-            audio.soltar_cache_de_archivo(ruta_mp3)
-            logger.info("Drive: convertido %s — en uso %sMB", archivo["name"], _mb(audio.memoria_en_uso_mb()))
-
-            analisis = audio.analizar_track(ruta_mp3)
-            peaks = audio.calcular_peaks(ruta_mp3)
+            ruta_mp3, duracion, analisis, peaks = r["ruta_mp3"], r["duracion"], r["analisis"], r["peaks"]
+            logger.info("Drive: procesado %s — en uso %sMB", archivo["name"], _mb(audio.memoria_en_uso_mb()))
 
             try:
                 storage_path = storage.subir_archivo_desde_ruta(ruta_mp3, "tema.mp3")
@@ -365,9 +352,9 @@ class Revision:
             # Portada: igual que la subida clásica por defecto, se mantiene la
             # que trae el archivo (si trae una).
             try:
-                caratula = audio.extraer_caratula(ruta_mp3)
-                if caratula:
-                    imagen, ext = caratula
+                if r.get("caratula"):
+                    ruta_caratula, ext = r["caratula"]
+                    imagen = Path(ruta_caratula).read_bytes()
                     key_portada = f"portadas/{track_id}.{ext}"
                     storage.subir_bytes(imagen, key_portada)
                     self._rpc("drive_subida_portada", {"p_track_id": track_id, "p_key": key_portada})
@@ -381,3 +368,39 @@ class Revision:
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+
+def _procesar_archivo(ruta_original: Path, tmp_dir: Path) -> dict:
+    """
+    Todo lo pesado de un tema, pensado para correr en el proceso aparte
+    (aislado.correr): duración, conversión a MP3 320 nivelado a −12 LUFS
+    (desde el archivo en disco, sea WAV, FLAC, AIFF, MP3...), BPM,
+    tonalidad, onda y carátula. No toca Drive ni la base ni R2. Devuelve
+    {"revisar": motivo} si el tema va a Por revisar, o los datos.
+    """
+    duracion = audio.obtener_duracion_seg(ruta_original)
+    if duracion is None:
+        return {"revisar": "No se pudo leer el audio."}
+    if duracion > DURACION_MAX_SEG:
+        return {"revisar": f"Dura más de {DURACION_MAX_SEG // 60} minutos ({duracion // 60} min)."}
+    try:
+        ruta_mp3, _aviso, nivelado = audio.transcodificar_a_mp3_320(ruta_original, tmp_dir / "convertido.mp3")
+    except RuntimeError as e:
+        return {"revisar": f"No se pudo convertir el audio: {e}"}
+    if ruta_mp3 != ruta_original:
+        ruta_original.unlink(missing_ok=True)
+    if not nivelado:
+        return {"revisar": "No se pudo nivelar el volumen (¿silencioso o dañado?)."}
+    audio.soltar_cache_de_archivo(ruta_mp3)
+    analisis = audio.analizar_track(ruta_mp3)
+    peaks = audio.calcular_peaks(ruta_mp3)
+    caratula = None
+    try:
+        extraida = audio.extraer_caratula(ruta_mp3)
+        if extraida:
+            imagen, ext = extraida
+            ruta_caratula = tmp_dir / f"caratula.{ext}"
+            ruta_caratula.write_bytes(imagen)
+            caratula = (str(ruta_caratula), ext)
+    except Exception:
+        logger.exception("Drive: no se pudo leer la carátula embebida")
+    return {"ruta_mp3": ruta_mp3, "duracion": duracion, "analisis": analisis, "peaks": peaks, "caratula": caratula}

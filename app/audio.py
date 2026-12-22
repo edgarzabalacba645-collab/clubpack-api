@@ -30,6 +30,7 @@ import json
 import logging
 import math
 import re
+import os
 import resource
 import shutil
 import subprocess
@@ -61,6 +62,74 @@ def _memoria_mb() -> str:
     propio = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     hijos = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
     return f"proceso={propio:.0f}MB pico, subprocesos={hijos:.0f}MB pico"
+
+
+def memoria_en_uso_mb() -> float | None:
+    """
+    Memoria que está usando AHORA todo el contenedor (este proceso + ffmpeg
+    + lo que el sistema no puede soltar), en MB — a diferencia de
+    _memoria_mb(), que es un pico que nunca baja. Es la cifra contra la que
+    Render corta en 512MB. Se lee del cgroup (v2: memory.current; v1:
+    memory.usage_in_bytes) restando la caché de archivos inactiva, que el
+    sistema libera solo antes de quedarse sin memoria (igual que "docker
+    stats"). Si no hay cgroup (en una PC), suma la memoria residente de este
+    proceso y sus subprocesos. Devuelve None si no se pudo leer nada.
+    """
+    try:
+        base = Path("/sys/fs/cgroup")
+        if (base / "memory.current").exists():
+            usado = int((base / "memory.current").read_text())
+            clave_inactiva = "inactive_file"
+            stat = (base / "memory.stat").read_text()
+        elif (base / "memory" / "memory.usage_in_bytes").exists():
+            usado = int((base / "memory" / "memory.usage_in_bytes").read_text())
+            clave_inactiva = "total_inactive_file"
+            stat = (base / "memory" / "memory.stat").read_text()
+        else:
+            usado = None
+        if usado is not None:
+            for linea in stat.splitlines():
+                nombre, _, valor = linea.partition(" ")
+                if nombre == clave_inactiva:
+                    usado -= int(valor)
+                    break
+            return max(usado, 0) / (1024 * 1024)
+    except Exception:
+        pass
+    try:
+        total = 0
+        pids = [os.getpid()]
+        while pids:
+            pid = pids.pop()
+            with open(f"/proc/{pid}/status") as f:
+                for linea in f:
+                    if linea.startswith("VmRSS:"):
+                        total += int(linea.split()[1]) * 1024
+            hijos = Path(f"/proc/{pid}/task/{pid}/children")
+            if hijos.exists():
+                pids += [int(x) for x in hijos.read_text().split()]
+        return total / (1024 * 1024)
+    except Exception:
+        return None
+
+
+def soltar_cache_de_archivo(ruta: Path) -> None:
+    """
+    Pide al sistema que no guarde en memoria (caché) el contenido de un
+    archivo temporal grande ya escrito, p.ej. un WAV de 90MB recién bajado
+    de Drive. En algunos hostings esa caché cuenta para el límite de
+    memoria del contenedor. No cambia el archivo; si no se puede, no pasa
+    nada.
+    """
+    try:
+        fd = os.open(ruta, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
 
 
 def liberar_memoria_al_sistema() -> None:

@@ -51,6 +51,15 @@ DURACION_MAX_SEG = 20 * 60
 # Una revisión no debería pasar mucho de 1 hora: lo que no entra queda
 # para la siguiente.
 TIEMPO_MAX_TANDA_SEG = 50 * 60
+# Freno por memoria: el plan gratis de Render corta (y reinicia) el
+# servidor en 512MB. Procesar un tema suma ~120MB por un rato (ffmpeg +
+# BPM/tonalidad), así que antes de arrancar cada uno se mira cuánto está
+# usando el servidor en ese momento; si ya pasa este número, se libera lo
+# que se pueda y, si sigue alto, la tanda se corta ahí y el resto queda
+# para la próxima revisión (cada 1 h). 22/12/2026: el servidor se reinició
+# por memoria a mitad de una tanda de WAV grandes (77-97MB).
+MEMORIA_MAX_PARA_ARRANCAR_MB = 380
+ESPERA_MEMORIA_SEG = 20
 EXTENSIONES_AUDIO = {"mp3", "wav", "flac", "aif", "aiff", "m4a", "aac", "ogg", "opus", "wma"}
 FORMATO = "Remixer - Artista Original - Tema - Versión"
 
@@ -59,6 +68,10 @@ _AR = timezone(timedelta(hours=-3))
 
 def _ahora_ar() -> str:
     return datetime.now(_AR).strftime("%d/%m/%Y %H:%M")
+
+
+def _mb(valor: float | None) -> str:
+    return "?" if valor is None else f"{valor:.0f}"
 
 
 def _extension(nombre: str) -> str:
@@ -81,6 +94,7 @@ class Revision:
         self.inicio = time.monotonic()
         self.cuenta = {"subido": 0, "duplicado": 0, "revisar": 0, "error": 0}
         self.quedan = 0
+        self.corte_por_memoria = False
 
     def _rpc(self, fn: str, params: dict):
         return self.cliente.rpc(fn, {"p_secret": self.secreto, **params}).execute().data
@@ -145,6 +159,7 @@ class Revision:
                 f"{_ahora_ar()}: {self.cuenta['subido']} subidos, {self.cuenta['duplicado']} duplicados, "
                 f"{self.cuenta['revisar']} a revisar, {self.cuenta['error']} con error"
                 + (f", {self.quedan} quedan para la próxima revisión" if self.quedan else "")
+                + (" (se cortó antes para no pasarse de memoria)" if self.corte_por_memoria else "")
             )
             try:
                 self._rpc("drive_subida_terminar", {"p_resumen": resumen, "p_cuenta": self.drive.email})
@@ -240,6 +255,10 @@ class Revision:
             if time.monotonic() - self.inicio > TIEMPO_MAX_TANDA_SEG:
                 self.quedan = len(cola) - i
                 break
+            if not self._hay_memoria_para_un_tema():
+                self.quedan = len(cola) - i
+                self.corte_por_memoria = True
+                break
             try:
                 self._subir_uno(archivo, carpeta_id, genero, datos_tema)
             except Exception as e:  # nunca cortar la tanda por un tema
@@ -250,6 +269,19 @@ class Revision:
                 audio.liberar_memoria_al_sistema()
                 self._progreso(procesados=i + 1)
             time.sleep(2)
+
+    def _hay_memoria_para_un_tema(self) -> bool:
+        en_uso = audio.memoria_en_uso_mb()
+        if en_uso is None or en_uso < MEMORIA_MAX_PARA_ARRANCAR_MB:
+            return True
+        logger.warning("Drive: memoria alta antes de un tema (%.0fMB), se espera y se libera.", en_uso)
+        audio.liberar_memoria_al_sistema()
+        time.sleep(ESPERA_MEMORIA_SEG)
+        en_uso = audio.memoria_en_uso_mb()
+        if en_uso is None or en_uso < MEMORIA_MAX_PARA_ARRANCAR_MB:
+            return True
+        logger.warning("Drive: memoria sigue alta (%.0fMB): la tanda se corta acá, sigue en la próxima revisión.", en_uso)
+        return False
 
     def _subir_uno(self, archivo: dict, carpeta_id: str, genero: dict, datos_tema: dict) -> None:
         nombre_genero = genero["nombre"]
@@ -263,6 +295,10 @@ class Revision:
                 self._registrar(archivo, nombre_genero, "error",
                                 f"No se pudo bajar de Drive, se reintenta en la próxima revisión: {e}")
                 return
+
+            audio.soltar_cache_de_archivo(ruta_original)
+            logger.info("Drive: bajado %s (%.1fMB) — en uso %sMB", archivo["name"],
+                        ruta_original.stat().st_size / (1024 * 1024), _mb(audio.memoria_en_uso_mb()))
 
             duracion = audio.obtener_duracion_seg(ruta_original)
             if duracion is None:
@@ -284,6 +320,8 @@ class Revision:
                 self._apartar(archivo, carpeta_id, nombre_genero, "revisar",
                               "No se pudo nivelar el volumen (¿silencioso o dañado?).")
                 return
+            audio.soltar_cache_de_archivo(ruta_mp3)
+            logger.info("Drive: convertido %s — en uso %sMB", archivo["name"], _mb(audio.memoria_en_uso_mb()))
 
             analisis = audio.analizar_track(ruta_mp3)
             peaks = audio.calcular_peaks(ruta_mp3)

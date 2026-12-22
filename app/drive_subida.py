@@ -53,12 +53,15 @@ DURACION_MAX_SEG = 20 * 60
 TIEMPO_MAX_TANDA_SEG = 50 * 60
 # Freno por memoria: el plan gratis de Render corta (y reinicia) el
 # servidor en 512MB. Procesar un tema suma ~120MB por un rato (ffmpeg +
-# BPM/tonalidad), así que antes de arrancar cada uno se mira cuánto está
-# usando el servidor en ese momento; si ya pasa este número, se libera lo
-# que se pueda y, si sigue alto, la tanda se corta ahí y el resto queda
-# para la próxima revisión (cada 1 h). 22/12/2026: el servidor se reinició
-# por memoria a mitad de una tanda de WAV grandes (77-97MB).
-MEMORIA_MAX_PARA_ARRANCAR_MB = 380
+# BPM/tonalidad), así que antes de arrancar cada uno se mira la memoria
+# que el servidor no puede soltar (audio.memoria_en_uso_mb: sin caché de
+# archivos, que ocupa ~130MB más con las librerías y se suelta sola). Si
+# pasa este número, se libera lo que se pueda y, si sigue alta, la tanda
+# se corta ahí y el resto queda para la próxima revisión (cada 1 h).
+# 22/12/2026: el servidor se reinició por memoria a mitad de una tanda de
+# WAV grandes; la primera versión del freno (380MB contando la caché)
+# frenaba tandas enteras sin necesidad.
+MEMORIA_MAX_PARA_ARRANCAR_MB = 300
 ESPERA_MEMORIA_SEG = 20
 EXTENSIONES_AUDIO = {"mp3", "wav", "flac", "aif", "aiff", "m4a", "aac", "ogg", "opus", "wma"}
 FORMATO = "Remixer - Artista Original - Tema - Versión"
@@ -95,6 +98,7 @@ class Revision:
         self.cuenta = {"subido": 0, "duplicado": 0, "revisar": 0, "error": 0}
         self.quedan = 0
         self.corte_por_memoria = False
+        self.memoria_al_cortar: float | None = None
 
     def _rpc(self, fn: str, params: dict):
         return self.cliente.rpc(fn, {"p_secret": self.secreto, **params}).execute().data
@@ -159,7 +163,8 @@ class Revision:
                 f"{_ahora_ar()}: {self.cuenta['subido']} subidos, {self.cuenta['duplicado']} duplicados, "
                 f"{self.cuenta['revisar']} a revisar, {self.cuenta['error']} con error"
                 + (f", {self.quedan} quedan para la próxima revisión" if self.quedan else "")
-                + (" (se cortó antes para no pasarse de memoria)" if self.corte_por_memoria else "")
+                + (f" (se cortó antes para no pasarse de memoria: {_mb(self.memoria_al_cortar)} MB en uso)"
+                   if self.corte_por_memoria else "")
             )
             try:
                 self._rpc("drive_subida_terminar", {"p_resumen": resumen, "p_cuenta": self.drive.email})
@@ -280,6 +285,7 @@ class Revision:
         en_uso = audio.memoria_en_uso_mb()
         if en_uso is None or en_uso < MEMORIA_MAX_PARA_ARRANCAR_MB:
             return True
+        self.memoria_al_cortar = en_uso
         logger.warning("Drive: memoria sigue alta (%.0fMB): la tanda se corta acá, sigue en la próxima revisión.", en_uso)
         return False
 

@@ -66,34 +66,29 @@ def _memoria_mb() -> str:
 
 def memoria_en_uso_mb() -> float | None:
     """
-    Memoria que está usando AHORA todo el contenedor (este proceso + ffmpeg
-    + lo que el sistema no puede soltar), en MB — a diferencia de
-    _memoria_mb(), que es un pico que nunca baja. Es la cifra contra la que
-    Render corta en 512MB. Se lee del cgroup (v2: memory.current; v1:
-    memory.usage_in_bytes) restando la caché de archivos inactiva, que el
-    sistema libera solo antes de quedarse sin memoria (igual que "docker
-    stats"). Si no hay cgroup (en una PC), suma la memoria residente de este
-    proceso y sus subprocesos. Devuelve None si no se pudo leer nada.
+    Memoria que el servidor NO puede soltar ahora (la de los programas:
+    Python, numpy/librosa, ffmpeg), en MB, para todo el contenedor. No
+    cuenta la caché de archivos (ni la de las librerías cargadas ni la de
+    los audios temporales), porque el sistema la suelta sola antes de
+    quedarse sin memoria. Primera versión (22/12/2026) contaba también la
+    caché "activa" y en Render daba alto aun con el servidor quieto: la
+    tanda se frenaba sin necesidad.
+
+    Se lee del cgroup (v2: anon + shmem de memory.stat; v1: total_rss +
+    total_shmem). Si no hay cgroup (en una PC), suma la memoria anónima
+    (RssAnon) de este proceso y sus subprocesos. None si no se pudo leer.
     """
     try:
-        base = Path("/sys/fs/cgroup")
-        if (base / "memory.current").exists():
-            usado = int((base / "memory.current").read_text())
-            clave_inactiva = "inactive_file"
-            stat = (base / "memory.stat").read_text()
-        elif (base / "memory" / "memory.usage_in_bytes").exists():
-            usado = int((base / "memory" / "memory.usage_in_bytes").read_text())
-            clave_inactiva = "total_inactive_file"
-            stat = (base / "memory" / "memory.stat").read_text()
-        else:
-            usado = None
-        if usado is not None:
-            for linea in stat.splitlines():
-                nombre, _, valor = linea.partition(" ")
-                if nombre == clave_inactiva:
-                    usado -= int(valor)
-                    break
-            return max(usado, 0) / (1024 * 1024)
+        for archivo, claves in (
+            (Path("/sys/fs/cgroup/memory.stat"), ("anon", "shmem")),
+            (Path("/sys/fs/cgroup/memory/memory.stat"), ("total_rss", "total_shmem")),
+        ):
+            if archivo.exists():
+                valores = dict(
+                    linea.split(" ", 1) for linea in archivo.read_text().splitlines() if " " in linea
+                )
+                if all(c in valores for c in claves):
+                    return sum(int(valores[c]) for c in claves) / (1024 * 1024)
     except Exception:
         pass
     try:
@@ -103,7 +98,7 @@ def memoria_en_uso_mb() -> float | None:
             pid = pids.pop()
             with open(f"/proc/{pid}/status") as f:
                 for linea in f:
-                    if linea.startswith("VmRSS:"):
+                    if linea.startswith("RssAnon:"):
                         total += int(linea.split()[1]) * 1024
             hijos = Path(f"/proc/{pid}/task/{pid}/children")
             if hijos.exists():

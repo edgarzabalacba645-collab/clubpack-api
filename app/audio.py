@@ -838,10 +838,24 @@ def detectar_bpm(ruta_mp3: Path, duracion_seg: int | None = None) -> float | Non
     if not lecturas:
         return None
     bpm = lecturas[0] if len(lecturas) == 1 else _mejor_lectura(lecturas)
-    # Entero, como lo muestran Serato y Virtual DJ (99,8 → 100). Los temas
-    # producidos en computadora tienen BPM entero; en los en vivo la
-    # diferencia es menor a medio BPM.
-    return float(round(bpm))
+    return redondear_bpm(bpm)
+
+
+BPM_AJUSTE_A_ENTERO = 0.2  # a menos de esto de un entero, se toma el entero
+
+
+def redondear_bpm(bpm: float) -> float:
+    """
+    Como lo muestran Serato y Virtual DJ: miden el tempo fino con la grilla
+    de golpes y muestran un decimal. Los temas hechos en computadora tienen
+    BPM entero (100,0), así que si la medición cae muy cerca de un entero
+    (99,9 / 100,1) se guarda el entero; si no (temas en vivo, que se
+    aceleran o frenan), queda con un decimal (99,7).
+    """
+    entero = round(bpm)
+    if abs(bpm - entero) <= BPM_AJUSTE_A_ENTERO:
+        return float(entero)
+    return round(bpm, 1)
 
 
 def _mejor_lectura(lecturas: list[float]) -> float:

@@ -227,6 +227,73 @@ def nivelar_siguiente(x_webhook_secret: str | None = Header(default=None)):
     return {"estado": "arrancado"}
 
 
+# --- Recalcular el BPM del catálogo (sql/030_recalculo_bpm.sql) ----------
+#
+# Mismo esquema que el nivelado automático y con el MISMO candado: nunca
+# corre a la vez que el nivelado ni que una tanda de Drive. Solo baja el
+# MP3 y lo mide (no lo vuelve a subir); el número lo guarda la base.
+
+
+def _medir_bpm_de_r2(storage_path: str) -> float | None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="clubpack_bpm_"))
+    try:
+        ruta = tmp_dir / "tema.mp3"
+        storage.descargar_a_archivo(storage_path, ruta)
+        return audio.detectar_bpm(ruta)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _bucle_recalculo_bpm(secreto: str) -> None:
+    from .. import aislado
+
+    try:
+        cliente = deps.cliente_para_webhook()
+        while True:
+            filas = cliente.rpc("bpm_recalculo_siguiente", {"p_secret": secreto}).execute().data or []
+            if not filas:
+                logger.info("Recalculo de BPM: no quedan pendientes o terminó la ventana")
+                return
+            track = filas[0]
+            bpm, motivo = None, None
+            try:
+                bpm = aislado.correr(_medir_bpm_de_r2, track["storage_path"])
+                if bpm is None:
+                    motivo = "No se pudo medir el BPM"
+            except Exception as e:  # nunca cortar el bucle por un tema
+                logger.exception("Recalculo de BPM: error con %s", track["id"])
+                motivo = f"Error: {e}"
+            cliente.rpc(
+                "bpm_recalculo_resultado",
+                {"p_secret": secreto, "p_track_id": track["id"], "p_bpm": bpm, "p_motivo": motivo},
+            ).execute()
+            logger.info("Recalculo de BPM: %s -> %s", track["id"], bpm if bpm is not None else motivo)
+            audio.liberar_memoria_al_sistema()
+            time.sleep(1)
+    except Exception:
+        logger.exception("Recalculo de BPM: se cortó el bucle")
+    finally:
+        _nivelado_auto_lock.release()
+
+
+@router.post("/recalcular-bpm-siguiente")
+def recalcular_bpm_siguiente(x_webhook_secret: str | None = Header(default=None)):
+    """Lo llama cada minuto el job de pg_cron 'recalculo_bpm' mientras dure su ventana."""
+    if not x_webhook_secret:
+        raise HTTPException(status_code=401, detail="Secreto inválido")
+    if _drive_lock.locked():
+        return {"estado": "esperando_drive"}
+    if not _nivelado_auto_lock.acquire(blocking=False):
+        return {"estado": "ya_corriendo"}
+    try:
+        deps.cliente_para_webhook().rpc("bpm_recalculo_siguiente", {"p_secret": x_webhook_secret}).execute()
+    except Exception:
+        _nivelado_auto_lock.release()
+        raise HTTPException(status_code=401, detail="Secreto inválido")
+    threading.Thread(target=_bucle_recalculo_bpm, args=(x_webhook_secret,), daemon=True).start()
+    return {"estado": "arrancado"}
+
+
 # --- Subida automática desde Google Drive (sql/027_subida_drive.sql) -------
 #
 # El job de pg_cron 'drive_subida' llama acá como mucho una vez por hora (o

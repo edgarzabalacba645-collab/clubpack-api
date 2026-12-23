@@ -88,13 +88,27 @@ def _cliente_del_usuario(token: str) -> ClienteBase:
     ))
 
 
-def get_usuario_actual(authorization: str | None = Header(default=None)) -> UsuarioAutenticado:
+def token_del_header(authorization: str | None) -> str:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Falta el header Authorization: Bearer <token>")
 
     token = authorization.split(" ", 1)[1].strip()
     if not token:
         raise HTTPException(status_code=401, detail="Token vacío")
+    return token
+
+
+def cliente_con_token(token: str) -> ClienteBase:
+    """Cliente que corre como el dueño del token SIN validarlo antes contra
+    Supabase Auth (ahorra el viaje a auth/v1/user). Solo sirve si TODO lo
+    que se haga con él pasa por PostgREST, que valida la firma y el
+    vencimiento del token en cada llamada y la rechaza (401) si no sirve.
+    Lo usa el reproductor (ver datos_escucha_track en tracks.py)."""
+    return _cliente_del_usuario(token)
+
+
+def get_usuario_actual(authorization: str | None = Header(default=None)) -> UsuarioAutenticado:
+    token = token_del_header(authorization)
 
     # Valida el token contra Supabase Auth y de paso obtiene el user id.
     try:

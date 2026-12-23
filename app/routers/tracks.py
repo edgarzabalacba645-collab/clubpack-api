@@ -5,13 +5,16 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, Form, Header, HTTPException, UploadFile
+from postgrest.exceptions import APIError
 
 from .. import aislado, audio, duplicados, staging, storage, zip_utils
 from ..config import settings
 from ..deps import (
     UsuarioAutenticado,
+    cliente_con_token,
     get_usuario_actual,
+    token_del_header,
     requiere_admin,
     requiere_puede_descargar,
     requiere_puede_subir,
@@ -454,11 +457,62 @@ def confirmar_subida(
         audio.liberar_memoria_al_sistema()
 
 
+# Vigencia de la URL para escuchar/descargar — ver el comentario en
+# obtener_url_descarga.
+EXPIRA_URL_SEG = 1800
+
+
+def _url_para_escuchar(track_id: str, token: str) -> DescargaUrlResponse | None:
+    """
+    Camino rápido del reproductor (registrar=false), 23/12/2026: Edgar
+    notaba ~2 s entre elegir un tema y que arranque. El camino de siempre
+    hace 3 viajes seguidos de Render a Supabase (auth/v1/user, la fila del
+    tema y puede_escuchar_track); acá es uno solo, datos_escucha_track
+    (sql/032), y el token lo valida PostgREST en esa misma llamada.
+
+    Devuelve None si la función todavía no existe en la base (sql/032 sin
+    correr): ahí sigue el camino de siempre.
+    """
+    cliente = cliente_con_token(token)
+    try:
+        resp = cliente.rpc("datos_escucha_track", {"p_track_id": track_id}).execute()
+    except APIError as e:
+        codigo = str(getattr(e, "code", "") or "")
+        if codigo == "PGRST202":  # la función no existe todavía
+            return None
+        if codigo.startswith("PGRST30") or codigo == "401":
+            raise HTTPException(status_code=401, detail="Token inválido o vencido")
+        if codigo == "22P02":  # id que no es un uuid
+            raise HTTPException(status_code=404, detail="Track no encontrado.")
+        raise
+
+    datos = resp.data or {}
+    if not datos.get("existe"):
+        raise HTTPException(status_code=404, detail="Track no encontrado.")
+    if not datos.get("puede"):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Necesitás una suscripción activa para escuchar esto. "
+                "Mientras tanto podés escuchar gratis los últimos 10 temas de Cachengue."
+            ),
+        )
+    track = datos["track"]
+    nombre = f"{zip_utils.nombre_descarga(track)}.mp3"
+    url = storage.generar_url_descarga(track["storage_path"], nombre_descarga=nombre, expira_seg=EXPIRA_URL_SEG)
+    return DescargaUrlResponse(
+        url=url,
+        expira_seg=EXPIRA_URL_SEG,
+        duracion_seg=track.get("duracion_seg"),
+        peaks=track.get("peaks"),
+    )
+
+
 @router.get("/{track_id}/download-url", response_model=DescargaUrlResponse)
 def obtener_url_descarga(
     track_id: str,
     registrar: bool = True,
-    usuario: UsuarioAutenticado = Depends(get_usuario_actual),
+    authorization: str | None = Header(default=None),
 ):
     """
     URL firmada para bajar (o previsualizar) un track.
@@ -485,6 +539,12 @@ def obtener_url_descarga(
     a puede_descargar, que es además la misma función que de verdad
     protege el insert en `descargas` por RLS.
     """
+    if not registrar:
+        rapida = _url_para_escuchar(track_id, token_del_header(authorization))
+        if rapida is not None:
+            return rapida
+    usuario = get_usuario_actual(authorization)
+
     resp = (
         usuario.client.table("tracks")
         .select("id, titulo, artista_original, remixer, bpm, storage_path, duracion_seg, peaks")
@@ -525,7 +585,7 @@ def obtener_url_descarga(
     # actual dura más de 5 minutos, esa URL precargada llegaba vencida al
     # momento de usarla. 30 minutos da margen de sobra incluso para temas
     # largos, sin ser un riesgo real en un catálogo privado.
-    expira = 1800
+    expira = EXPIRA_URL_SEG
     url = storage.generar_url_descarga(track["storage_path"], nombre_descarga=nombre, expira_seg=expira)
 
     if registrar:

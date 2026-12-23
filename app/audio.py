@@ -759,12 +759,50 @@ def _tempo_en(ruta: Path, offset_seg: float) -> float | None:
         y, sr = librosa.load(io.BytesIO(wav_bytes), sr=22050, mono=True)
         if y.size == 0:
             return None
-        tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
+        tempo, golpes = librosa.beat.beat_track(y=y, sr=sr, units="time")
         bpm = float(tempo[0]) if hasattr(tempo, "__len__") else float(tempo)
-        return round(bpm, 1)
+        # El tempo que devuelve librosa sale de una grilla fija (con 22050 Hz
+        # y saltos de 512 muestras solo puede dar 99,4 / 103,4 / 129,2...,
+        # nunca 100 ni 128). Se afina con los tiempos reales de los golpes,
+        # que ya vienen calculados: no cuesta memoria ni tiempo extra.
+        afinado = _afinar_tempo(golpes, bpm)
+        return round(afinado if afinado is not None else bpm, 2)
     except Exception:
         logger.exception("Falló la detección de BPM en offset %.1fs", offset_seg)
         return None
+
+
+def _afinar_tempo(golpes_seg, tempo_grueso: float) -> float | None:
+    """
+    Tempo preciso a partir de los tiempos de los golpes (en segundos):
+    recta de "número de golpe" contra "tiempo" (regresión lineal), cuya
+    pendiente es la duración exacta de un golpe. Tolera golpes salteados
+    y descarta los que se corren más de 10% del intervalo típico.
+    Devuelve None si hay pocos golpes o si el resultado se aleja más de
+    6% del tempo de librosa (así nunca cambia la "octava": un tema que
+    librosa lee a la mitad o al doble sigue igual que antes).
+    """
+    import numpy as np
+
+    golpes = np.asarray(golpes_seg, dtype=float)
+    if golpes.size < 8:
+        return None
+    intervalos = np.diff(golpes)
+    tipico = float(np.median(intervalos))
+    if tipico <= 0:
+        return None
+    pasos = np.maximum(1, np.round(intervalos / tipico)).astype(int)
+    indices = np.concatenate([[0], np.cumsum(pasos)])
+    validos = np.concatenate([[True], np.abs(intervalos / pasos - tipico) < 0.1 * tipico])
+    if validos.sum() < 8:
+        return None
+    pendiente, _ = np.polyfit(indices[validos], golpes[validos], 1)
+    if pendiente <= 0:
+        return None
+    bpm = 60.0 / float(pendiente)
+    if abs(bpm - tempo_grueso) > 0.06 * tempo_grueso:
+        return None
+    return bpm
 
 
 def detectar_bpm(ruta_mp3: Path, duracion_seg: int | None = None) -> float | None:
@@ -799,10 +837,11 @@ def detectar_bpm(ruta_mp3: Path, duracion_seg: int | None = None) -> float | Non
 
     if not lecturas:
         return None
-    if len(lecturas) == 1:
-        return lecturas[0]
-
-    return _mejor_lectura(lecturas)
+    bpm = lecturas[0] if len(lecturas) == 1 else _mejor_lectura(lecturas)
+    # Entero, como lo muestran Serato y Virtual DJ (99,8 → 100). Los temas
+    # producidos en computadora tienen BPM entero; en los en vivo la
+    # diferencia es menor a medio BPM.
+    return float(round(bpm))
 
 
 def _mejor_lectura(lecturas: list[float]) -> float:
@@ -816,7 +855,7 @@ def _mejor_lectura(lecturas: list[float]) -> float:
 
     mas_repetido = max(grupos, key=len)
     if len(mas_repetido) >= 2:
-        return round(sum(mas_repetido) / len(mas_repetido), 1)
+        return round(sum(mas_repetido) / len(mas_repetido), 2)
 
     # Las 3 lecturas difieren entre sí (no hay mayoría): la mediana es la
     # mejor estimación disponible sin inclinarse a ningún lado.

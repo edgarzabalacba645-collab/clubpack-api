@@ -309,7 +309,7 @@ class Revision:
             # Lo pesado (ffmpeg + librosa) va en un proceso aparte que se
             # cierra al terminar: ver app/aislado.py.
             try:
-                r = aislado.correr(_procesar_archivo, ruta_original, tmp_dir)
+                r = aislado.correr(_procesar_archivo, ruta_original, tmp_dir, nombre_genero)
             except aislado.TrabajoAisladoFallo as e:
                 self._registrar(archivo, nombre_genero, "error", f"{e} Se reintenta en la próxima revisión.")
                 return
@@ -369,7 +369,7 @@ class Revision:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def _procesar_archivo(ruta_original: Path, tmp_dir: Path) -> dict:
+def _procesar_archivo(ruta_original: Path, tmp_dir: Path, genero: str | None = None) -> dict:
     """
     Todo lo pesado de un tema, pensado para correr en el proceso aparte
     (aislado.correr): duración, conversión a MP3 320 nivelado a −12 LUFS
@@ -391,7 +391,7 @@ def _procesar_archivo(ruta_original: Path, tmp_dir: Path) -> dict:
     if not nivelado:
         return {"revisar": "No se pudo nivelar el volumen (¿silencioso o dañado?)."}
     audio.soltar_cache_de_archivo(ruta_mp3)
-    analisis = audio.analizar_track(ruta_mp3)
+    analisis = audio.analizar_track(ruta_mp3, genero=genero)
     peaks = audio.calcular_peaks(ruta_mp3)
     caratula = None
     try:

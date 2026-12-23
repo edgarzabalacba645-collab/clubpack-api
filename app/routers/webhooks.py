@@ -234,12 +234,12 @@ def nivelar_siguiente(x_webhook_secret: str | None = Header(default=None)):
 # MP3 y lo mide (no lo vuelve a subir); el número lo guarda la base.
 
 
-def _medir_bpm_de_r2(storage_path: str) -> float | None:
+def _medir_bpm_de_r2(storage_path: str, genero: str | None = None) -> float | None:
     tmp_dir = Path(tempfile.mkdtemp(prefix="clubpack_bpm_"))
     try:
         ruta = tmp_dir / "tema.mp3"
         storage.descargar_a_archivo(storage_path, ruta)
-        return audio.detectar_bpm(ruta)
+        return audio.detectar_bpm(ruta, genero=genero)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -257,7 +257,7 @@ def _bucle_recalculo_bpm(secreto: str) -> None:
             track = filas[0]
             bpm, motivo = None, None
             try:
-                bpm = aislado.correr(_medir_bpm_de_r2, track["storage_path"])
+                bpm = aislado.correr(_medir_bpm_de_r2, track["storage_path"], track.get("genero"))
                 if bpm is None:
                     motivo = "No se pudo medir el BPM"
             except Exception as e:  # nunca cortar el bucle por un tema

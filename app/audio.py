@@ -748,8 +748,12 @@ def _extraer_segmento_wav(ruta_mp3: Path, offset_seg: float, duracion_seg: float
     return resultado.stdout
 
 
-def _tempo_en(ruta: Path, offset_seg: float) -> float | None:
-    """Una sola lectura de tempo, arrancando en offset_seg."""
+def _tempo_en(ruta: Path, offset_seg: float, rango: tuple[float, float] | None = None) -> float | None:
+    """
+    Una sola lectura de tempo, arrancando en offset_seg. Con `rango`
+    (bpm mínimo, máximo) el tempo se busca solo dentro de ese rango, como
+    el "BPM Range" de Serato (ver rango_bpm_de_genero).
+    """
     import librosa
 
     try:
@@ -759,7 +763,12 @@ def _tempo_en(ruta: Path, offset_seg: float) -> float | None:
         y, sr = librosa.load(io.BytesIO(wav_bytes), sr=22050, mono=True)
         if y.size == 0:
             return None
-        tempo, golpes = librosa.beat.beat_track(y=y, sr=sr, units="time")
+        prior = None
+        if rango:
+            from scipy import stats
+
+            prior = stats.uniform(rango[0], rango[1] - rango[0])
+        tempo, golpes = librosa.beat.beat_track(y=y, sr=sr, units="time", prior=prior)
         bpm = float(tempo[0]) if hasattr(tempo, "__len__") else float(tempo)
         # El tempo que devuelve librosa sale de una grilla fija (con 22050 Hz
         # y saltos de 512 muestras solo puede dar 99,4 / 103,4 / 129,2...,
@@ -805,7 +814,33 @@ def _afinar_tempo(golpes_seg, tempo_grueso: float) -> float | None:
     return bpm
 
 
-def detectar_bpm(ruta_mp3: Path, duracion_seg: int | None = None) -> float | None:
+# Rango de BPM por género, igual que el "BPM Range" de Serato: en el
+# cuarteto el acento 3+3+2 (tresillo) hace que el medidor lea 2/3 del
+# tempo real (150 → 100) o la mitad (158 → 79). Edgar (23/12/2026): los
+# cuartetos van de 130 a 160. Con el rango, el tempo se busca solo ahí.
+RANGOS_BPM_GENERO = {"cuarteto": (120.0, 180.0)}
+
+
+def bpm_fuera_de_rango(bpm: float | None, genero: str | None) -> bool:
+    """True si el género tiene rango y este BPM cae afuera (hay que volver a medir)."""
+    rango = rango_bpm_de_genero(genero)
+    return bool(rango and bpm and not (rango[0] <= bpm <= rango[1]))
+
+
+def rango_bpm_de_genero(genero: str | None) -> tuple[float, float] | None:
+    """Cuarteto, Cuarteto Clásico, Cuarteto Remix... → rango del cuarteto."""
+    if not genero:
+        return None
+    nombre = genero.lower()
+    for clave, rango in RANGOS_BPM_GENERO.items():
+        if clave in nombre:
+            return rango
+    return None
+
+
+def detectar_bpm(
+    ruta_mp3: Path, duracion_seg: int | None = None, genero: str | None = None
+) -> float | None:
     """
     Estima el BPM tomando 3 lecturas — a los 25%, 50% y 75% de la duración
     del tema — y se queda con la que se repite entre las tres. Una sola
@@ -833,7 +868,8 @@ def detectar_bpm(ruta_mp3: Path, duracion_seg: int | None = None) -> float | Non
     else:
         puntos = [total * 0.25, total * 0.50, total * 0.75]
 
-    lecturas = [b for b in (_tempo_en(ruta_mp3, p) for p in puntos) if b is not None]
+    rango = rango_bpm_de_genero(genero)
+    lecturas = [b for b in (_tempo_en(ruta_mp3, p, rango) for p in puntos) if b is not None]
 
     if not lecturas:
         return None
@@ -1149,7 +1185,7 @@ def fijar_caratula_generica(ruta_mp3: Path) -> None:
         logger.exception("No se pudo fijar la carátula genérica en %s", ruta_mp3)
 
 
-def analizar_track(ruta_mp3: Path) -> dict:
+def analizar_track(ruta_mp3: Path, genero: str | None = None) -> dict:
     """
     Corre duración + BPM + tonalidad + fingerprint de una. Pensado para
     /tracks/analyze. Logueado paso a paso a propósito: con el plan
@@ -1162,7 +1198,7 @@ def analizar_track(ruta_mp3: Path) -> dict:
     logger.info("analizar_track: inicio — %s", _memoria_mb())
     duracion = obtener_duracion_seg(ruta_mp3)
     logger.info("analizar_track: duración=%ss — %s", duracion, _memoria_mb())
-    bpm = detectar_bpm(ruta_mp3, duracion_seg=duracion)
+    bpm = detectar_bpm(ruta_mp3, duracion_seg=duracion, genero=genero)
     logger.info("analizar_track: bpm=%s — %s", bpm, _memoria_mb())
     key = detectar_key(ruta_mp3, duracion_seg=duracion)
     logger.info("analizar_track: key=%s — %s", key, _memoria_mb())

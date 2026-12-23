@@ -73,10 +73,16 @@ def _convertir_y_analizar(ruta_subida: Path, ruta_salida: Path, recorte_fin_seg:
     return ruta_mp3, aviso, nivelado, audio.analizar_track(ruta_mp3)
 
 
-def _bpm_key_y_peaks(ruta_mp3: Path, bpm: float | None, key: str | None):
+def _bpm_key_y_peaks(ruta_mp3: Path, bpm: float | None, key: str | None, genero: str | None = None):
     """Corre en el proceso aparte (aislado.correr) para confirmar_subida."""
     duracion_seg = audio.obtener_duracion_seg(ruta_mp3)
-    bpm_final = bpm if bpm is not None else audio.detectar_bpm(ruta_mp3, duracion_seg=duracion_seg)
+    # El análisis (/tracks/analyze) se hace antes de elegir el género. Si
+    # el género tiene rango (cuarteto) y el BPM quedó afuera, se vuelve a
+    # medir dentro del rango (ver audio.rango_bpm_de_genero).
+    if bpm is None or audio.bpm_fuera_de_rango(bpm, genero):
+        bpm_final = audio.detectar_bpm(ruta_mp3, duracion_seg=duracion_seg, genero=genero) or bpm
+    else:
+        bpm_final = bpm
     key_final = key if key is not None else audio.detectar_key(ruta_mp3, duracion_seg=duracion_seg)
     return duracion_seg, bpm_final, key_final, audio.calcular_peaks(ruta_mp3)
 
@@ -364,14 +370,21 @@ def confirmar_subida(
         # BPM/tonalidad (si faltan) y onda en un proceso aparte (ver
         # app/aislado.py). Si calcular_peaks falla no bloquea la subida:
         # el track queda creado igual, solo que sin peaks.
+        nombre_genero = None
+        if body.genero_id:
+            try:
+                g = usuario.client.table("generos").select("nombre").eq("id", body.genero_id).limit(1).execute()
+                nombre_genero = (g.data or [{}])[0].get("nombre")
+            except Exception:
+                logger.exception("confirmar_subida: no se pudo leer el género")
         try:
             duracion_seg, bpm_final, key_final, peaks = aislado.correr(
-                _bpm_key_y_peaks, entrada.ruta_mp3, body.bpm, body.key_armonica
+                _bpm_key_y_peaks, entrada.ruta_mp3, body.bpm, body.key_armonica, nombre_genero
             )
         except aislado.TrabajoAisladoFallo:
             logger.exception("confirmar_subida: falló el proceso aparte, se calcula en el mismo proceso")
             duracion_seg, bpm_final, key_final, peaks = _bpm_key_y_peaks(
-                entrada.ruta_mp3, body.bpm, body.key_armonica
+                entrada.ruta_mp3, body.bpm, body.key_armonica, nombre_genero
             )
 
         fila = {

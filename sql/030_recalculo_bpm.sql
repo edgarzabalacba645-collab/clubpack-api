@@ -13,10 +13,9 @@
 --    la vez que el nivelado ni que una tanda de Drive.
 --  - No vuelve a subir ni a tocar el audio: solo baja el MP3, mide y
 --    guarda el número.
---  - Cuáles: temas activos de hasta 20 min cuyo BPM vino del medidor
---    viejo (con decimales, o un valor de su grilla fija como 152,0). Un
---    BPM entero que no sale de esa grilla (80, 160...) lo escribió
---    alguien a mano y no se toca.
+--  - Cuáles: todos los temas activos de hasta 20 min, también los 7 con
+--    BPM cargado a mano (Edgar 23/12: "suma los corregidos a mano, capaz
+--    con el ajuste los calcula bien"; él los revisa al final).
 --  - bpm_recalculo guarda el BPM anterior de cada tema: se puede volver
 --    atrás con
 --      update tracks t set bpm = r.bpm_anterior from bpm_recalculo r
@@ -44,17 +43,6 @@ create table if not exists public.bpm_recalculo (
 );
 alter table public.bpm_recalculo enable row level security;
 
--- ¿Este BPM salió del medidor viejo? (grilla de librosa: 60*22050/512/n)
-create or replace function public._bpm_es_del_medidor_viejo(p_bpm numeric)
-returns boolean
-language sql
-immutable
-as $$
-    select p_bpm is null or p_bpm <= 0
-        or p_bpm <> round(p_bpm)
-        or abs(p_bpm - round(60 * 22050 / 512.0 / round(60 * 22050 / 512.0 / p_bpm), 1)) < 0.06;
-$$;
-
 create or replace function public.bpm_recalculo_siguiente(p_secret text)
 returns table (id uuid, storage_path text)
 language plpgsql
@@ -72,7 +60,6 @@ begin
         from public.tracks t
         where t.estado = 'activo'
           and coalesce(t.duracion_seg, 0) <= 1200
-          and public._bpm_es_del_medidor_viejo(t.bpm)
           and not exists (select 1 from public.bpm_recalculo r where r.track_id = t.id)
         order by t.fecha_subida, t.id
         limit 1;

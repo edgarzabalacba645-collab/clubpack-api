@@ -748,7 +748,12 @@ def _extraer_segmento_wav(ruta_mp3: Path, offset_seg: float, duracion_seg: float
     return resultado.stdout
 
 
-def _tempo_en(ruta: Path, offset_seg: float, rango: tuple[float, float] | None = None) -> float | None:
+def _tempo_en(
+    ruta: Path,
+    offset_seg: float,
+    rango: tuple[float, float] | None = None,
+    razones: tuple[float, ...] | None = None,
+) -> float | None:
     """
     Una sola lectura de tempo, arrancando en offset_seg. Con `rango`
     (bpm mínimo, máximo) el tempo se busca solo dentro de ese rango, como
@@ -764,7 +769,7 @@ def _tempo_en(ruta: Path, offset_seg: float, rango: tuple[float, float] | None =
         if y.size == 0:
             return None
         prior = None
-        if rango:
+        if rango and not razones:
             from scipy import stats
 
             prior = stats.uniform(rango[0], rango[1] - rango[0])
@@ -775,7 +780,15 @@ def _tempo_en(ruta: Path, offset_seg: float, rango: tuple[float, float] | None =
         # nunca 100 ni 128). Se afina con los tiempos reales de los golpes,
         # que ya vienen calculados: no cuesta memoria ni tiempo extra.
         afinado = _afinar_tempo(golpes, bpm)
-        return round(afinado if afinado is not None else bpm, 2)
+        bpm = afinado if afinado is not None else bpm
+        if rango and razones and not (rango[0] <= bpm <= rango[1]):
+            razon = next((r for r in razones if rango[0] <= bpm * r <= rango[1]), None)
+            if razon is not None:
+                objetivo = bpm * razon
+                _, golpes2 = librosa.beat.beat_track(y=y, sr=sr, units="time", bpm=objetivo)
+                afinado2 = _afinar_tempo(golpes2, objetivo)
+                bpm = afinado2 if afinado2 is not None else objetivo
+        return round(bpm, 2)
     except Exception:
         logger.exception("Falló la detección de BPM en offset %.1fs", offset_seg)
         return None
@@ -818,13 +831,34 @@ def _afinar_tempo(golpes_seg, tempo_grueso: float) -> float | None:
 # cuarteto el acento 3+3+2 (tresillo) hace que el medidor lea 2/3 del
 # tempo real (150 → 100) o la mitad (158 → 79). Edgar (23/12/2026): los
 # cuartetos van de 130 a 160. Con el rango, el tempo se busca solo ahí.
-RANGOS_BPM_GENERO = {"cuarteto": (120.0, 180.0)}
+# En el Rkt pasa algo parecido con el dembow (caja en 3+3+2 semicorcheas):
+# se lee 4/3 del tempo (92 → 123, 102 → 136). Edgar (24/12/2026): el Rkt va
+# de 90 a 102; el rango deja margen para los "Rkt chill" de 84-87.
+#
+# Dos formas de usar el rango:
+#  - cuarteto: el tempo se busca solo dentro del rango (prior de librosa).
+#  - rkt: con el rango solo, el dembow igual engañaba al medidor (100 → 81
+#    en las pruebas). Se mide libre y, si cae afuera, se prueba la lectura
+#    por las razones típicas del error en ese orden (3/4 primero: 134 →
+#    100) y se vuelve a marcar el pulso con ese tempo para afinarlo.
+RANGOS_BPM_GENERO = {"cuarteto": (120.0, 180.0), "rkt": (80.0, 106.0)}
+RAZONES_BPM_GENERO = {"rkt": (0.75, 0.5, 2.0 / 3.0, 1.5, 2.0)}
 
 
 def bpm_fuera_de_rango(bpm: float | None, genero: str | None) -> bool:
     """True si el género tiene rango y este BPM cae afuera (hay que volver a medir)."""
     rango = rango_bpm_de_genero(genero)
     return bool(rango and bpm and not (rango[0] <= bpm <= rango[1]))
+
+
+def _razones_de_genero(genero: str | None) -> tuple[float, ...] | None:
+    if not genero:
+        return None
+    nombre = genero.lower()
+    for clave, razones in RAZONES_BPM_GENERO.items():
+        if clave in nombre:
+            return razones
+    return None
 
 
 def rango_bpm_de_genero(genero: str | None) -> tuple[float, float] | None:
@@ -869,7 +903,8 @@ def detectar_bpm(
         puntos = [total * 0.25, total * 0.50, total * 0.75]
 
     rango = rango_bpm_de_genero(genero)
-    lecturas = [b for b in (_tempo_en(ruta_mp3, p, rango) for p in puntos) if b is not None]
+    razones = _razones_de_genero(genero)
+    lecturas = [b for b in (_tempo_en(ruta_mp3, p, rango, razones) for p in puntos) if b is not None]
 
     if not lecturas:
         return None

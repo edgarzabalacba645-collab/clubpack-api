@@ -63,6 +63,11 @@ TIEMPO_MAX_TANDA_SEG = 50 * 60
 # frenaba tandas enteras sin necesidad.
 MEMORIA_MAX_PARA_ARRANCAR_MB = 300
 ESPERA_MEMORIA_SEG = 20
+# Carpeta de cada género: "PLAYLIST - <Género>" (el servidor ignora el
+# prefijo al comparar). La propiedad interna guarda el id del género para
+# reconocer la carpeta aunque el género cambie de nombre.
+PREFIJO_CARPETA = "PLAYLIST - "
+PROPIEDAD_GENERO = "playlist_genero_id"
 EXTENSIONES_AUDIO = {"mp3", "wav", "flac", "aif", "aiff", "m4a", "aac", "ogg", "opus", "wma"}
 FORMATO = "Remixer - Artista Original - Tema - Versión"
 
@@ -98,6 +103,7 @@ class Revision:
         self.cuenta = {"subido": 0, "duplicado": 0, "revisar": 0, "error": 0}
         self.quedan = 0
         self.corte_por_memoria = False
+        self.avisos_carpetas: list[str] = []
         self.memoria_al_cortar: float | None = None
 
     def _rpc(self, fn: str, params: dict):
@@ -165,6 +171,7 @@ class Revision:
                 + (f", {self.quedan} quedan para la próxima revisión" if self.quedan else "")
                 + (f" (se cortó antes para no pasarse de memoria: {_mb(self.memoria_al_cortar)} MB en uso)"
                    if self.corte_por_memoria else "")
+                + (f". Carpetas: {'; '.join(self.avisos_carpetas)}" if self.avisos_carpetas else "")
             )
             try:
                 self._rpc("drive_subida_terminar", {"p_resumen": resumen, "p_cuenta": self.drive.email})
@@ -186,6 +193,7 @@ class Revision:
         for nombre in (CARPETA_SUBIDOS, CARPETA_DUPLICADOS, CARPETA_REVISAR):
             if nombre not in self.carpetas:
                 self.carpetas[nombre] = self.drive.crear_carpeta(nombre, raiz_id)
+        self._ordenar_carpetas_de_generos(raiz_id, carpetas_raiz, datos.get("generos") or [])
         self.lista_id = next(
             (a["id"] for a in contenido
              if a["mimeType"] != CARPETA_MIME and claves.clave_genero(a["name"]) == claves.clave_genero(LISTA_SUBIDOS)),
@@ -274,6 +282,76 @@ class Revision:
                 audio.liberar_memoria_al_sistema()
                 self._progreso(procesados=i + 1)
             time.sleep(2)
+
+    def _ordenar_carpetas_de_generos(self, raiz_id: str, carpetas_raiz: list[dict], generos: list[dict]) -> None:
+        """
+        Una carpeta "PLAYLIST - <Género>" por cada género de PLAYLIST:
+        - Marca (con una propiedad interna, invisible en Drive) cada carpeta
+          que ya coincide por nombre con un género, para reconocerla aunque
+          el género cambie de nombre.
+        - Si un género cambió de nombre en PLAYLIST, renombra su carpeta
+          marcada (los temas que estén adentro siguen ahí).
+        - Crea la carpeta de cada género que no tenga.
+        Nunca borra ni mueve carpetas: una carpeta de un género que ya no
+        existe queda como está (lo que se ponga ahí va a Por revisar, como
+        siempre). Si algo falla en Drive, sigue con el resto de la revisión
+        y lo cuenta en el resumen. `carpetas_raiz` se actualiza en el lugar.
+        """
+        por_id = {g["id"]: g for g in generos}
+        por_clave = {claves.clave_genero(g["nombre"]): g for g in generos}
+        claves_usadas = {claves.clave_genero(c["name"]) for c in carpetas_raiz}
+        ids_con_carpeta: set[str] = set()
+
+        def esperado(g: dict) -> str:
+            return f"{PREFIJO_CARPETA}{g['nombre']}"
+
+        # 1) Carpetas ya marcadas: renombrar si el género cambió de nombre.
+        for c in carpetas_raiz:
+            gid = (c.get("appProperties") or {}).get(PROPIEDAD_GENERO)
+            if not gid or gid not in por_id or gid in ids_con_carpeta:
+                continue
+            ids_con_carpeta.add(gid)
+            g = por_id[gid]
+            nueva = claves.clave_genero(g["nombre"])
+            if claves.clave_genero(c["name"]) == nueva:
+                continue
+            if nueva in claves_usadas:
+                continue  # ya hay otra carpeta con el nombre nuevo: no se pisa
+            try:
+                self.drive.actualizar(c["id"], nombre=esperado(g))
+                claves_usadas.add(nueva)
+                self.avisos_carpetas.append(f'renombrada "{c["name"]}" a "{esperado(g)}"')
+                c["name"] = esperado(g)
+            except Exception as e:
+                logger.warning("Drive: no se pudo renombrar la carpeta %s: %s", c["name"], e)
+                self.avisos_carpetas.append(f'no se pudo renombrar "{c["name"]}"')
+
+        # 2) Carpetas sin marca que coinciden por nombre: marcarlas.
+        for c in carpetas_raiz:
+            if (c.get("appProperties") or {}).get(PROPIEDAD_GENERO):
+                continue
+            g = por_clave.get(claves.clave_genero(c["name"]))
+            if not g or g["id"] in ids_con_carpeta:
+                continue
+            ids_con_carpeta.add(g["id"])
+            try:
+                self.drive.actualizar(c["id"], app_properties={PROPIEDAD_GENERO: g["id"]})
+            except Exception as e:
+                logger.warning("Drive: no se pudo marcar la carpeta %s: %s", c["name"], e)
+
+        # 3) Géneros sin carpeta: crearla.
+        for g in generos:
+            if g["id"] in ids_con_carpeta or claves.clave_genero(g["nombre"]) in claves_usadas:
+                continue
+            try:
+                nuevo_id = self.drive.crear_carpeta(esperado(g), raiz_id, {PROPIEDAD_GENERO: g["id"]})
+                carpetas_raiz.append({"id": nuevo_id, "name": esperado(g), "mimeType": CARPETA_MIME,
+                                      "appProperties": {PROPIEDAD_GENERO: g["id"]}})
+                claves_usadas.add(claves.clave_genero(g["nombre"]))
+                self.avisos_carpetas.append(f'creada "{esperado(g)}"')
+            except Exception as e:
+                logger.warning("Drive: no se pudo crear la carpeta de %s: %s", g["nombre"], e)
+                self.avisos_carpetas.append(f'no se pudo crear "{esperado(g)}"')
 
     def _hay_memoria_para_un_tema(self) -> bool:
         en_uso = audio.memoria_en_uso_mb()

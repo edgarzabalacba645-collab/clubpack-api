@@ -85,7 +85,7 @@ class Drive:
         while True:
             params = {
                 "q": f"'{carpeta_id}' in parents and trashed = false",
-                "fields": "nextPageToken,files(id,name,mimeType,md5Checksum,size)",
+                "fields": "nextPageToken,files(id,name,mimeType,md5Checksum,size,appProperties)",
                 "pageSize": "1000",
                 "supportsAllDrives": "true",
                 "includeItemsFromAllDrives": "true",
@@ -138,13 +138,30 @@ class Drive:
         )
         self._check(resp, "escribir el archivo de texto")
 
-    def crear_carpeta(self, nombre: str, padre_id: str) -> str:
+    def crear_carpeta(self, nombre: str, padre_id: str, app_properties: dict | None = None) -> str:
+        cuerpo = {"name": nombre, "mimeType": CARPETA_MIME, "parents": [padre_id]}
+        if app_properties:
+            cuerpo["appProperties"] = app_properties
         resp = self._http.post(
             f"{API}/files", headers=self._h(), params={"supportsAllDrives": "true", "fields": "id"},
-            json={"name": nombre, "mimeType": CARPETA_MIME, "parents": [padre_id]},
+            json=cuerpo,
         )
         self._check(resp, f"crear la carpeta {nombre}")
         return resp.json()["id"]
+
+    def actualizar(self, file_id: str, nombre: str | None = None, app_properties: dict | None = None):
+        """Cambia el nombre y/o marcas internas (appProperties, invisibles en
+        Drive para Edgar) de un archivo o carpeta. No lo mueve ni lo borra."""
+        cuerpo: dict = {}
+        if nombre:
+            cuerpo["name"] = nombre
+        if app_properties:
+            cuerpo["appProperties"] = app_properties
+        resp = self._http.patch(
+            f"{API}/files/{file_id}", headers=self._h(), params={"supportsAllDrives": "true", "fields": "id"},
+            json=cuerpo,
+        )
+        self._check(resp, "actualizar la carpeta")
 
     def mover(self, file_id: str, desde_id: str, hacia_id: str, descripcion: str | None = None):
         cuerpo = {"description": descripcion[:2000]} if descripcion else {}

@@ -833,7 +833,7 @@ def _afinar_tempo(golpes_seg, tempo_grueso: float) -> float | None:
 # cuartetos van de 130 a 160. Con el rango, el tempo se busca solo ahí.
 # En el Rkt pasa algo parecido con el dembow (caja en 3+3+2 semicorcheas):
 # se lee 4/3 del tempo (92 → 123, 102 → 136). Edgar (24/12/2026): el Rkt va
-# de 90 a 102; el rango deja margen para los "Rkt chill" de 84-87.
+# de 85 a 105 (lo corrigió él mismo).
 #
 # Dos formas de usar el rango:
 #  - cuarteto: el tempo se busca solo dentro del rango (prior de librosa).
@@ -841,7 +841,7 @@ def _afinar_tempo(golpes_seg, tempo_grueso: float) -> float | None:
 #    en las pruebas). Se mide libre y, si cae afuera, se prueba la lectura
 #    por las razones típicas del error en ese orden (3/4 primero: 134 →
 #    100) y se vuelve a marcar el pulso con ese tempo para afinarlo.
-RANGOS_BPM_GENERO = {"cuarteto": (120.0, 180.0), "rkt": (80.0, 106.0)}
+RANGOS_BPM_GENERO = {"cuarteto": (120.0, 180.0), "rkt": (85.0, 105.0)}
 RAZONES_BPM_GENERO = {"rkt": (0.75, 0.5, 2.0 / 3.0, 1.5, 2.0)}
 
 

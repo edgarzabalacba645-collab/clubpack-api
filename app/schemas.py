@@ -151,6 +151,21 @@ class ZipRequest(BaseModel):
     track_ids: list[str] = Field(min_length=1)
 
 
+class UrlsEscuchaRequest(BaseModel):
+    track_ids: list[str] = Field(min_length=1, max_length=60)
+
+
+class UrlEscucha(BaseModel):
+    url: str
+    duracion_seg: int | None = None
+
+
+class UrlsEscuchaResponse(BaseModel):
+    # track_id -> URL firmada. Los que no se pueden escuchar no vienen.
+    urls: dict[str, UrlEscucha]
+    expira_seg: int
+
+
 class EscaneoResponse(BaseModel):
     tracks_analizados: int
     nuevos_por_fingerprint: int

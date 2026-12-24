@@ -9,11 +9,12 @@ las tiene.
 import logging
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile
+from postgrest.exceptions import APIError
 
 from .. import storage
 from ..config import settings
-from ..deps import UsuarioAutenticado, requiere_acceso_activo, requiere_admin
+from ..deps import UsuarioAutenticado, cliente_con_token, requiere_acceso_activo, requiere_admin, token_del_header
 from ..schemas import ImagenUrlResponse, ImagenSubidaResponse
 
 router = APIRouter(tags=["imagenes"])
@@ -54,7 +55,7 @@ def _extension_de(file: UploadFile) -> str:
 @router.get("/imagenes/url", response_model=ImagenUrlResponse)
 def url_imagen(
     path: str,
-    usuario: UsuarioAutenticado = Depends(requiere_acceso_activo),
+    authorization: str | None = Header(default=None),
 ):
     """
     URL firmada temporal para mostrar una portada o una imagen de
@@ -65,6 +66,20 @@ def url_imagen(
     """
     if not path.startswith(PREFIJOS_PERMITIDOS):
         raise HTTPException(status_code=403, detail="Esa ruta no se puede leer por acá.")
+    # Mismo criterio que requiere_acceso_activo, pero en UN viaje a la base
+    # (24/12/2026): el token lo valida PostgREST en la llamada misma, sin el
+    # viaje extra a auth/v1/user. Cada portada en pantalla pasa por acá, y
+    # con la CPU mínima de Render hacían cola delante del tema que se toca.
+    cliente = cliente_con_token(token_del_header(authorization))
+    try:
+        activo = cliente.rpc("tiene_acceso_activo").execute().data
+    except APIError as e:
+        codigo = str(getattr(e, "code", "") or "")
+        if codigo.startswith("PGRST30") or codigo == "401":
+            raise HTTPException(status_code=401, detail="Token inválido o vencido")
+        raise
+    if not activo:
+        raise HTTPException(status_code=403, detail="Tu suscripción no está activa. Hablá con un admin del grupo.")
     url = storage.generar_url_descarga(path, expira_seg=3600)
     return ImagenUrlResponse(url=url)
 

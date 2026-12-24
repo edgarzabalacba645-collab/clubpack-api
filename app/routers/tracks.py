@@ -27,6 +27,9 @@ from ..schemas import (
     ConfirmarSubidaRequest,
     DescargaMultipleResponse,
     DescargaUrlResponse,
+    UrlEscucha,
+    UrlsEscuchaRequest,
+    UrlsEscuchaResponse,
     DuplicadoCandidato,
     NivelarVolumenResponse,
     PendientesPeaksResponse,
@@ -506,6 +509,36 @@ def _url_para_escuchar(track_id: str, token: str) -> DescargaUrlResponse | None:
         duracion_seg=track.get("duracion_seg"),
         peaks=track.get("peaks"),
     )
+
+
+@router.post("/urls-escucha", response_model=UrlsEscuchaResponse)
+def urls_escucha(body: UrlsEscuchaRequest, authorization: str | None = Header(default=None)):
+    """
+    URLs para escuchar de varios temas en un solo pedido (24/12/2026): la
+    web las pide de antemano para los temas que hay en pantalla, así al
+    tocar uno no espera al servidor (ver sql/033). Sin peaks: esos la web
+    los trae directo de la base al tocar el tema. Mismo permiso que
+    /download-url?registrar=false; los que no se pueden escuchar no vienen.
+    """
+    cliente = cliente_con_token(token_del_header(authorization))
+    ids = list(dict.fromkeys(body.track_ids))[:60]
+    try:
+        resp = cliente.rpc("datos_escucha_tracks", {"p_ids": ids}).execute()
+    except APIError as e:
+        codigo = str(getattr(e, "code", "") or "")
+        if codigo.startswith("PGRST30") or codigo == "401":
+            raise HTTPException(status_code=401, detail="Token inválido o vencido")
+        if codigo == "22P02":
+            raise HTTPException(status_code=400, detail="Algún id no es válido.")
+        raise
+    urls: dict[str, UrlEscucha] = {}
+    for track in resp.data or []:
+        nombre = f"{zip_utils.nombre_descarga(track)}.mp3"
+        urls[str(track["id"])] = UrlEscucha(
+            url=storage.generar_url_descarga(track["storage_path"], nombre_descarga=nombre, expira_seg=EXPIRA_URL_SEG),
+            duracion_seg=track.get("duracion_seg"),
+        )
+    return UrlsEscuchaResponse(urls=urls, expira_seg=EXPIRA_URL_SEG)
 
 
 @router.get("/{track_id}/download-url", response_model=DescargaUrlResponse)

@@ -147,6 +147,14 @@ class Revision:
         except Exception:
             logger.exception("Drive: no se pudo guardar el avance de la tanda")
 
+    def _tema_actual(self, texto: str | None) -> None:
+        """Anota en qué tema y paso va la tanda (sql/037), para saber dónde se
+        cortó si el servidor se reinicia a mitad. Nunca corta nada."""
+        try:
+            self._rpc("drive_subida_tema_actual", {"p_texto": texto})
+        except Exception:
+            logger.debug("Drive: no se pudo anotar el tema actual", exc_info=True)
+
     def _anotar_en_lista(self, linea: str) -> None:
         """Agrega una línea a "PLAYLIST - Temas subidos.txt" (si existe). Nunca
         corta la publicación: si falla, queda en el log del servidor."""
@@ -383,6 +391,9 @@ class Revision:
         storage_path = None
         try:
             ruta_original = tmp_dir / f"original.{_extension(archivo['name'])}"
+            tamano = f"{int(archivo.get('size') or 0) / (1024 * 1024):.0f} MB"
+            self._tema_actual(f"\"{archivo['name']}\" ({tamano}, {nombre_genero}): bajando de Drive"
+                              f" (memoria {_mb(audio.memoria_en_uso_mb())} MB)")
             try:
                 self.drive.descargar(archivo["id"], ruta_original, settings.MAX_UPLOAD_MB * 1024 * 1024)
             except Exception as e:
@@ -396,6 +407,8 @@ class Revision:
 
             # Lo pesado (ffmpeg + librosa) va en un proceso aparte que se
             # cierra al terminar: ver app/aislado.py.
+            self._tema_actual(f"\"{archivo['name']}\" ({tamano}, {nombre_genero}): convirtiendo y analizando"
+                              f" (memoria {_mb(audio.memoria_en_uso_mb())} MB)")
             try:
                 r = aislado.correr(_procesar_archivo, ruta_original, tmp_dir, nombre_genero)
             except aislado.TrabajoAisladoFallo as e:
@@ -407,6 +420,8 @@ class Revision:
             ruta_mp3, duracion, analisis, peaks = r["ruta_mp3"], r["duracion"], r["analisis"], r["peaks"]
             logger.info("Drive: procesado %s — en uso %sMB", archivo["name"], _mb(audio.memoria_en_uso_mb()))
 
+            self._tema_actual(f"\"{archivo['name']}\" ({tamano}, {nombre_genero}): subiendo y publicando"
+                              f" (memoria {_mb(audio.memoria_en_uso_mb())} MB)")
             try:
                 storage_path = storage.subir_archivo_desde_ruta(ruta_mp3, "tema.mp3")
             except Exception as e:

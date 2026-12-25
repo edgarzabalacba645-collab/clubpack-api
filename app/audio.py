@@ -167,6 +167,11 @@ def liberar_memoria_al_sistema() -> None:
         logger.debug("liberar_memoria_al_sistema: malloc_trim no disponible en este sistema.")
 
 
+# True una vez que precalentar_librosa() terminó bien: los procesos aparte
+# (app/aislado.py) ya heredan librosa/numba listos y necesitan menos tope.
+LIBROSA_PRECALENTADA = False
+
+
 def precalentar_librosa() -> None:
     """
     Fuerza, con audio de mentira (2 segundos de silencio), los mismos dos
@@ -225,6 +230,8 @@ def precalentar_librosa() -> None:
             warnings.simplefilter("ignore")
             librosa.beat.beat_track(y=y, sr=22050)
             librosa.feature.chroma_cqt(y=y, sr=22050)
+        global LIBROSA_PRECALENTADA
+        LIBROSA_PRECALENTADA = True
         logger.info(
             "Precalentamiento de librosa/numba listo (beat_track + chroma_cqt) — %s",
             _memoria_mb(),

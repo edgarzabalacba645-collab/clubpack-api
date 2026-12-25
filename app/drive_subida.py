@@ -61,7 +61,12 @@ TIEMPO_MAX_TANDA_SEG = 50 * 60
 # 22/12/2026: el servidor se reinició por memoria a mitad de una tanda de
 # WAV grandes; la primera versión del freno (380MB contando la caché)
 # frenaba tandas enteras sin necesidad.
-MEMORIA_MAX_PARA_ARRANCAR_MB = 300
+# 25/12/2026: desde que cada tema va en un proceso aparte (app/aislado.py)
+# un tema suma ~80MB sobre la base, que no crece. En Render la base en
+# reposo quedó en ~300MB (librosa precalentada para que la compartan los
+# procesos aparte) y con el límite en 300 la tanda frenaba antes del primer
+# tema (59 temas trabados). 360 deja el pico en ~440MB, lejos de 512.
+MEMORIA_MAX_PARA_ARRANCAR_MB = 360
 ESPERA_MEMORIA_SEG = 20
 # Carpeta de cada género: "PLAYLIST - <Género>" (el servidor ignora el
 # prefijo al comparar). La propiedad interna guarda el id del género para
@@ -103,6 +108,7 @@ class Revision:
         self.cuenta = {"subido": 0, "duplicado": 0, "revisar": 0, "error": 0}
         self.quedan = 0
         self.corte_por_memoria = False
+        self.memoria_max_vista: float | None = None
         self.avisos_carpetas: list[str] = []
         self.memoria_al_cortar: float | None = None
 
@@ -172,6 +178,8 @@ class Revision:
                 + (f" (se cortó antes para no pasarse de memoria: {_mb(self.memoria_al_cortar)} MB en uso)"
                    if self.corte_por_memoria else "")
                 + (f". Carpetas: {'; '.join(self.avisos_carpetas)}" if self.avisos_carpetas else "")
+                + (f". Memoria antes de cada tema: hasta {_mb(self.memoria_max_vista)} MB"
+                   if self.memoria_max_vista is not None and not self.corte_por_memoria else "")
             )
             try:
                 self._rpc("drive_subida_terminar", {"p_resumen": resumen, "p_cuenta": self.drive.email})
@@ -355,6 +363,8 @@ class Revision:
 
     def _hay_memoria_para_un_tema(self) -> bool:
         en_uso = audio.memoria_en_uso_mb()
+        if en_uso is not None:
+            self.memoria_max_vista = max(self.memoria_max_vista or 0, en_uso)
         if en_uso is None or en_uso < MEMORIA_MAX_PARA_ARRANCAR_MB:
             return True
         logger.warning("Drive: memoria alta antes de un tema (%.0fMB), se espera y se libera.", en_uso)

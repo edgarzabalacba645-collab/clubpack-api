@@ -16,7 +16,7 @@
 alter table public.playlists
   add column if not exists es_publica boolean not null default true;
 
--- Listas nuevas: arrancan con el valor que elija Edgar (ver mensaje).
+-- Listas nuevas: arrancan públicas (elegido por Edgar, 25/12/2026).
 alter table public.playlists alter column es_publica set default true;
 
 drop policy if exists ver_playlists_con_acceso on public.playlists;
